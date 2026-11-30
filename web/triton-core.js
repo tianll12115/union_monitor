@@ -146,11 +146,15 @@ const sampleEligible = (row, metric = 'e2e') => !!row
       unresolved: rows.filter(r => r.pr == null && !(r.pr_candidates || []).length).length,
       ambiguous: rows.filter(r => r.pr == null && (r.pr_candidates || []).length).length,
       e2e: { included: 0, excluded: 0, reasons: {} },
-      npu: { included: 0, excluded: 0, reasons: {} } };
+      npu: { included: 0, excluded: 0, reasons: {} },
+      overlap: { both: 0, e2eOnly: {}, npuOnly: {} } };
     for (const row of rows) {
+      const e2e = sampleEligible(row);
+      const npu = sampleEligible(row, 'npu');
+      if (e2e && npu) result.overlap.both += 1;
       for (const metric of ['e2e', 'npu']) {
         const out = result[metric];
-        if (sampleEligible(row, metric)) { out.included += 1; continue; }
+        if (metric === 'e2e' ? e2e : npu) { out.included += 1; continue; }
         let reason;
         if (metric === 'npu') {
           reason = row.npu_data_missing || (row.npu_jobs || []).length || row.npu_queue_seconds != null
@@ -163,9 +167,15 @@ const sampleEligible = (row, metric = 'e2e') => !!row
             : row.e2e_sample_eligible === false ? 'explicit_metric_exclusion'
             : row.status === 'running' ? 'running_observation'
             : !['success', 'failure'].includes(row.status) ? 'non_sample_result' : 'invalid_or_missing_duration');
+          if (reason === 'unresolved_pr_batch_identity' && row.pr == null && row.is_integration_tests !== false
+              && row.workflows?.length && row.workflows.every(workflow => workflow.event === 'push')) {
+            reason = 'integration_push';
+          }
         }
         out.excluded += 1;
         out.reasons[reason] = (out.reasons[reason] || 0) + 1;
+        const otherMetricOnly = metric === 'e2e' ? npu && result.overlap.npuOnly : e2e && result.overlap.e2eOnly;
+        if (otherMetricOnly) otherMetricOnly[reason] = (otherMetricOnly[reason] || 0) + 1;
       }
     }
     return result;

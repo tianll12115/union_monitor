@@ -215,7 +215,7 @@
 </section>
 <section class="section">
   <div class="panel-head">
-    <div><h2>Integration Tests E2E</h2>${D.e2e_metric_notice ? `<p class="missing">${esc(D.e2e_metric_notice)}</p>` : ''}<p>每点为一次 Integration Tests；创建至最后 job 完成，含排队。重跑前置排队未知时仅展示观测值。点击查看 PR 提交历史。</p></div>
+    <div><h2>Integration Tests E2E</h2>${D.e2e_metric_notice ? `<p class="missing">${esc(D.e2e_metric_notice)}</p>` : ''}<p>每点为一次 Integration Tests，时长从创建算到最后一个 Job 完成，含排队。有效样本须已关联 PR、以成功或失败结束且有有效 E2E 时长。点击查看 PR 提交历史。</p></div>
     <div class="controls" data-role="e2eFilters">
       <button type="button" class="chip active" data-filter="all">全部</button>
       <button type="button" class="chip" data-filter="slow" title="以页级范围（分支×时间窗）的 P90 为阈值">耗时偏长</button>
@@ -247,13 +247,14 @@
 </section>
 <section class="section">
   <div class="panel-head">
-    <div><h2>NPU Job 排队时长</h2><p>每点为一次包含 NPU Job 的运行，纵轴取其子任务中最长排队时长。</p></div>
+    <div><h2>NPU Job 排队时长</h2><p>每点为一次包含 NPU Job 的运行，取最长 Job 排队时长。有效样本覆盖所有工作流，须以成功或失败结束且有有效排队数据，可包含未关联 PR 的运行。</p></div>
     <div class="controls" data-role="npuFilters">
       <button type="button" class="chip active" data-npu-filter="all">全部</button>
       <button type="button" class="chip" data-npu-filter="failure">失败</button>
       <button type="button" class="chip" data-npu-filter="running">执行中</button>
     </div>
   </div>
+  <p class="meta" data-role="sampleOverlap"></p>
   <div class="chart-wrap"><svg class="chart" data-role="npuChart" role="img" aria-label="NPU Job 排队时长"></svg></div>
   <div class="meta" data-role="npuDataNotice" role="status" style="padding:2px 20px 0"></div>
   <div style="padding:0 20px 2px"><div class="selection-stats" data-role="npuStats" aria-live="polite"></div></div>
@@ -700,15 +701,18 @@
       const accounting = core.metricAccounting(pool);
       const reasonNames = { unresolved_pr_batch_identity: 'PR 未关联', ambiguous_pr_batch_identity: 'PR 归属多候选',
         outside_integration_tests: '非 Integration Tests',
+        integration_push: '推送触发、未关联 PR 的 Integration Tests',
         non_sample_result: '非成功/失败完成结果', invalid_or_missing_duration: '时长无效或缺失',
         rerun_queue_start_unknown: '重跑前置排队未知', running_observation: '执行中观测',
         source_timestamp_inversion: '源时间戳倒置', source_timeline_conflict: '源 job/step 时间矛盾',
         legacy_metric_unverified: '旧快照未验证', explicit_metric_exclusion: '证据资格不足',
         no_npu_jobs: '无 NPU Job', missing_or_invalid_npu: 'NPU 明细缺失或异常' };
-      const describe = metric => Object.entries(metric.reasons).map(([reason, count]) => `${reasonNames[reason] || reason} ${count}`).join('、') || '无';
+      const describe = reasons => Object.entries(reasons).map(([reason, count]) => `${reasonNames[reason] || reason} ${count}`).join('、') || '无';
+      const { both, e2eOnly, npuOnly } = accounting.overlap;
       const unattributed = pool.filter(b => b.e2e_exclusion_reason === 'ambiguous_pr_batch_identity'
         && (b.status === 'success' || b.status === 'failure') && core.validDuration(b.duration_seconds)).length;
-      el('[data-role="sampleAccounting"]').textContent = `${accounting.total} 条运行（每条为 workflow/attempt，并非 PR 提交次数），${accounting.knownPrs} 个已关联 PR，${accounting.unresolved} 条未关联 PR，${accounting.ambiguous} 条 PR 多候选；E2E：纳入 ${accounting.e2e.included}，排除 ${accounting.e2e.excluded}（${describe(accounting.e2e)}）${unattributed ? `；另有 ${unattributed} 条有效时长观测因 PR 归属多候选未计入 KPI，可在全部批次查看` : ''}；NPU：纳入 ${accounting.npu.included}，排除 ${accounting.npu.excluded}（${describe(accounting.npu)}）。NPU 跨全部工作流，每次取最长 Job 等待；两项均仅统计成功/失败完成样本，图上另保留非样本观测。`;
+      el('[data-role="sampleAccounting"]').textContent = `${accounting.total} 条运行（每条为一次工作流执行或重跑），${accounting.knownPrs} 个已关联 PR，${accounting.unresolved} 条未关联 PR，${accounting.ambiguous} 条 PR 多候选；E2E：纳入 ${accounting.e2e.included}，排除 ${accounting.e2e.excluded}（${describe(accounting.e2e.reasons)}）${unattributed ? `；另有 ${unattributed} 条有效时长观测因 PR 归属多候选未计入 KPI，可在全部批次查看` : ''}；NPU：纳入 ${accounting.npu.included}，排除 ${accounting.npu.excluded}（${describe(accounting.npu.reasons)}）。NPU 跨全部工作流，每次取最长 Job 等待；两项均仅统计成功/失败完成样本，图上另保留非样本观测。`;
+      el('[data-role="sampleOverlap"]').textContent = `按页面分支和时间选区对账（图表各自的状态筛选前）：共同 ${both} 条；仅 E2E ${accounting.e2e.included - both} 条（${describe(e2eOnly)}）；仅 NPU ${accounting.npu.included - both} 条（${describe(npuOnly)}）。`;
       const counts = { success: 0, failure: 0, running: 0, cancelled: 0, skipped: 0, neutral: 0, unknown: 0 };
       pool.forEach(b => { if (counts[b.status] != null) counts[b.status] += 1; });
       statusPillsEl.innerHTML = Object.keys(counts)

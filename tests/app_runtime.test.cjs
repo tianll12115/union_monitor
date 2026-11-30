@@ -71,13 +71,12 @@ test('ADR-019: retired Triton method/quality tasks collapse to Triton engineerin
   }
 });
 
-test('ADR-019: triton records keeps supported conditions but explains retired sort/page', () => {
+test('ADR-019: triton records keeps supported conditions without a URL explanation', () => {
   const app = createApp();
   app.run("navigate('#projects/triton/records?sort=start&page=2&q=needle')");
   assert.equal(app.context.location.hash, '#projects/triton/engineering?q=needle', 'supported search survives the collapse');
   assert.equal(app.element('triton-view').hidden, false);
-  assert.match(app.element('notice').textContent, /sort/);
-  assert.match(app.element('notice').textContent, /page/);
+  assert.equal(app.element('notice').hidden, true);
 });
 
 test('ADR-019: a legacy UBS repo link preserves its search and scope conditions', () => {

@@ -11,8 +11,9 @@ test('data integrity: new CI contributes and all metric exclusions reconcile wit
     window_end:'2026-11-12T00:00:00Z',collected_at:'2026-11-12T00:00:00Z',
     discovery:{enumerated_runs:100,candidate_runs:5,excluded_runs:95},
     batches:[row(1),row(2,{duration_seconds:600}),
-      row(3,{pr:null,e2e_sample_eligible:false,e2e_exclusion_reason:'unresolved_pr_batch_identity'}),
-      row(4,{is_integration_tests:false,e2e_sample_eligible:false,e2e_exclusion_reason:'outside_integration_tests',npu_queue_seconds:null,
+      row(3,{pr:null,e2e_sample_eligible:false,e2e_exclusion_reason:'unresolved_pr_batch_identity',
+        workflows:[{id:3,event:'push',name:'Integration Tests',workflow_id:348219361,jobs:[]}]}),
+      row(4,{is_integration_tests:false,e2e_sample_eligible:false,e2e_exclusion_reason:'outside_integration_tests',
         action_name:'Documentation',workflows:[{id:4,name:'Documentation',workflow_id:99,path:'.github/workflows/docs.yml',jobs:[]}]}),
       row(5,{e2e_sample_eligible:false,e2e_exclusion_reason:'invalid_or_missing_duration',duration_seconds:null,npu_queue_seconds:null,npu_data_missing:true})]};
   await page.route('**/data/triton.json*',r=>r.fulfill({json:payload}));
@@ -24,7 +25,8 @@ test('data integrity: new CI contributes and all metric exclusions reconcile wit
   await expect(accounting).toContainText('4 个已关联 PR');
   await expect(accounting).toContainText('1 条未关联 PR');
   await expect(accounting).toContainText('E2E：纳入 2，排除 3');
-  await expect(accounting).toContainText('NPU：纳入 3，排除 2');
+  await expect(accounting).toContainText('NPU：纳入 4，排除 1');
+  await expect(page.locator('[data-role="sampleOverlap"]')).toContainText('共同 2 条；仅 E2E 0 条（无）；仅 NPU 2 条（推送触发、未关联 PR 的 Integration Tests 1、非 Integration Tests 1）');
   await expect(accounting).toContainText('NPU 跨全部工作流');
   await expect(accounting).toContainText('非 Integration Tests 1');
   await expect(page.locator('[data-role="boundary"]')).toContainText('发现对账：100 条源运行 = 5 条候选 + 95 条范围外运行');

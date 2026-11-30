@@ -31,6 +31,26 @@ function tritonBatch(o) {
   return Object.assign({ id: o.id, pr: o.pr, status: o.status, duration_seconds: o.duration_seconds, npu_data_missing: o.npu_data_missing === true, npu_queue_seconds: o.npu_queue_seconds }, o.e2e_sample_eligible === undefined ? {} : { e2e_sample_eligible: o.e2e_sample_eligible });
 }
 
+test('Triton sample accounting reconciles both metric populations by run', () => {
+  const common = { pr: 1, status: 'success', duration_seconds: 120, npu_queue_seconds: 0 };
+  const rows = [
+    common,
+    { ...common, is_integration_tests: false, e2e_exclusion_reason: 'outside_integration_tests' },
+    { ...common, pr: null, is_integration_tests: true, e2e_exclusion_reason: 'unresolved_pr_batch_identity', workflows: [{ event: 'push' }] },
+    { ...common, pr: null, e2e_exclusion_reason: 'unresolved_pr_batch_identity', workflows: [{ event: 'pull_request' }] },
+    { ...common, npu_data_missing: true },
+    { ...common, status: 'running' },
+  ];
+  const counts = T.metricAccounting(rows);
+  assert.deepEqual(counts.overlap, {
+    both: 1,
+    e2eOnly: { missing_or_invalid_npu: 1 },
+    npuOnly: { outside_integration_tests: 1, integration_push: 1, unresolved_pr_batch_identity: 1 },
+  });
+  assert.equal(counts.e2e.included, T.chartStats(rows).count);
+  assert.equal(counts.npu.included, T.chartStats(rows, 'npu').count);
+});
+
 test('EC-005-AC02: Triton E2E and NPU samples are independent with distinct P50/P90', () => {
   const rows = [
     tritonBatch({ id: 'T1', pr: 1, status: 'success', e2e_sample_eligible: true, duration_seconds: 0, npu_data_missing: false, npu_queue_seconds: 0 }),

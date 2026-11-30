@@ -94,7 +94,7 @@ function unavailableProjectTask(route,reason){
 function applyProjectRoute(route){
  const q=route.query||{};
  const tritonKeys=['repository','branch','q','filter','npu','showAll','unknown','from','to','batch'];
- let retiredFilters=[];let sortUpgraded=false;let retiredRecordConditions=[];
+ let retiredFilters=[];let sortUpgraded=false;
  if(q.repository&&typeof q.repository!=='string'){unavailableProjectTask(route,'不支持重复或无效的仓库条件。');return;}
  if(!['ubs','triton'].includes(route.project)){unavailableProjectTask(route,'未找到此项目的已接入视图。');return;}
  /* ADR-019: 退役任务集中迁移表——method 与 Triton 的质量/采集页统一折叠到当前社区的规范页，并给出可见说明。 */
@@ -107,8 +107,9 @@ function applyProjectRoute(route){
   /* EC-003: batch records merge into the engineering page — one S drives the
      summary, two diagnostic charts and the single records list; the legacy
      #projects/triton/records address collapses to the canonical engineering URL. */
-  if(route.task==='records'){const keep={};for(const k of tritonKeys)if(q[k]!=null)keep[k]=q[k];history.replaceState(null,'',Router.formatRoute({view:'projects',project:'triton',task:'engineering',query:keep}));retiredRecordConditions=Object.keys(q).filter(k=>!tritonKeys.includes(k));}
+  if(route.task==='records'){const keep={};for(const k of tritonKeys)if(q[k]!=null)keep[k]=q[k];history.replaceState(null,'',Router.formatRoute({view:'projects',project:'triton',task:'engineering',query:keep}));}
   applyRoute({domain:'triton'});
+  return;
  }else{
   if(!['overview','engineering','trends','records'].includes(route.task)){unavailableProjectTask(route,'当前兼容页面未提供此任务视图。');return;}
   if(q.repository==='all'&&route.task!=='overview'){unavailableProjectTask(route,'当前兼容页面未提供全仓库的此任务视图，请选择单仓。');return;}
@@ -151,10 +152,9 @@ function applyProjectRoute(route){
  /* TS28-008 AC1: a repeated `branch` is a legitimate multi-branch selection
     (parsed into an array), not a duplicate-value defect; only other repeated
     keys keep the "first value wins" warning. */
- const repeatableKeys=['branch'],knownKeys=['repository','entity','branch','from','to','basis','q','sort','page','tm','state','tf','qf','ps','pr','batch'],unknownKey=Object.keys(q).find(k=>!(route.project==='triton'?tritonKeys:knownKeys).includes(k)),dupKey=Object.keys(q).find(k=>Array.isArray(q[k])&&!repeatableKeys.includes(k));
+ const repeatableKeys=['branch'],knownKeys=['repository','entity','branch','from','to','basis','q','sort','page','tm','state','tf','qf','ps','pr','batch'],unknownKey=Object.keys(q).find(k=>!knownKeys.includes(k)),dupKey=Object.keys(q).find(k=>Array.isArray(q[k])&&!repeatableKeys.includes(k));
  if(sortUpgraded){$('notice').hidden=false;$('notice').textContent='排序口径已升级：原「创建时间从新到旧」已改为按最近代码提交时间排序，地址已规范为 sort=submitted。';}
   else if(retiredFilters.length){$('notice').hidden=false;$('notice').textContent='已精简：'+retiredFilters.join('、')+'筛选已随高级分析面板移除，请在 PR 详情查看相关字段；本次未按这些条件筛选。';}
- else if(retiredRecordConditions.length){$('notice').hidden=false;$('notice').textContent='批次记录已并入工程效能页；地址中的「'+retiredRecordConditions.join('、')+'」条件由页面内控件控制，本次未随地址应用。';}
  else if(unknownKey||dupKey){$('notice').hidden=false;$('notice').textContent=unknownKey?'URL 包含不支持的参数「'+unknownKey+'」，已忽略。':('URL 参数「'+dupKey+'」重复出现，仅保留首个值。');}
 }
 function applyRoute(route){

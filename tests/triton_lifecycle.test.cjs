@@ -5,7 +5,7 @@ const vm = require('node:vm');
 
 // Run the real view against bounded DOM/timer boundaries. Browser gates test
 // the rendered layout and focus; these checks inspect its actual markup/state.
-function viewHarness() {
+function viewHarness(options = {}) {
   const nodes = new Map(), documentListeners = new Set(), resizeListeners = new Set(), intervals = new Set(), downloads = [], observers = [];
   const node = selector => {
     if (!nodes.has(selector)) nodes.set(selector, {
@@ -21,7 +21,7 @@ function viewHarness() {
   const container = node('container');
   container.querySelector = node;
   const context = {
-    ...require('../web/triton-core.js'), Units:require('../web/units.js'), Date, Intl, Blob,
+    ...require('../web/triton-core.js'), ...options, Units:require('../web/units.js'), Date, Intl, Blob,
     ResizeObserver:class { constructor(callback){this.callback=callback;observers.push(this);} observe(target){this.target=target;} disconnect(){this.disconnected=true;} },
     Metrics:{async saveCsv(rows,name){downloads.push({name,rows});return {mode:'saved',name,url:'/exports/'+name};}},
     URL:{createObjectURL(blob){downloads.push({blob});return 'blob:qualifications';},revokeObjectURL(){}},
@@ -197,4 +197,23 @@ test('EC-008-AC03: 起点未知但有来源身份的批次可从“时间未知(
   const row = rows.find(r => String(r[0]) === '900');
   assert.ok(row, 'unknown-start batch exported');
   assert.equal(row[startIdx], '时间未知');
+});
+
+test('list searches reuse the committed dashboard summary and do not prebuild modal evidence', () => {
+  const { dashboardStats } = require('../web/triton-core.js');
+  let aggregations = 0;
+  const h = viewHarness({
+    openTritonDetail() {},
+    dashboardStats(rows) { aggregations++; return dashboardStats(rows); },
+  });
+  h.view.render(sample(), h.container);
+  const atMount = aggregations;
+  h.node('[data-role="showAll"]').onclick();
+  const search = h.node('[data-role="search"]');
+  search.value = 'Example';
+  search.oninput();
+  const markup = h.node('[data-role="attention"]').innerHTML;
+  assert.match(markup, /aria-haspopup="dialog"/);
+  assert.doesNotMatch(markup, /class="detail(?:-meta)?"/);
+  assert.equal(aggregations, atMount);
 });

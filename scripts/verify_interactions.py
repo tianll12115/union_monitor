@@ -455,7 +455,9 @@ TRITON_VIEW_CONTRACTS = [
     ('row_click_expand', "if (e.target.closest('a')) return;"),
     ('row_aria_expanded', "btn.setAttribute('aria-expanded', String(open));"),
     ('row_toggle_button',
-     'class="row-toggle" aria-expanded="false" aria-controls="${ids.detailId}"'),
+     """const action = root.openTritonDetail
+        ? 'aria-haspopup="dialog"'
+        : `aria-expanded="false" aria-controls="${ids.detailId}"`"""),
     ('destroy_timer', 'clearInterval(freshTimer);'),
     ('destroy_resize', "window.removeEventListener('resize', onResize);"),
     ('destroy_click', "document.removeEventListener('click', onDocClick);"),

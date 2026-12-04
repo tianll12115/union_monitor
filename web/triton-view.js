@@ -335,14 +335,36 @@
       [viewStart, viewEnd] = core.windowForHours(domainStart, domainEnd, 72);
     }
 
-    const branchPool = () => core.filterBranches(D.batches, selectedBranches);
-    const pageSet = () => core.selectWindow(branchPool(), viewStart, viewEnd);
-    const currentSummary = () => core.dashboardStats(pageSet());
-    const searchPool = () => pageSet().filter(b => core.matchesQuery(b, searchInput.value));
+    const batchIndex = new Map(D.batches.map((batch, index) => [batch, index]));
+    const batchById = new Map(D.batches.map(batch => [String(batch.id), batch]));
+    const marksByChart = new Map();
+    const allRowMarkup = new WeakMap();
+    let branchKey, branchRows, windowScope;
+    function branchPool() {
+      const key = JSON.stringify([...selectedBranches]);
+      if (key !== branchKey) {
+        branchKey = key;
+        branchRows = core.filterBranches(D.batches, selectedBranches);
+      }
+      return branchRows;
+    }
+    function scope() {
+      const branches = branchPool();
+      if (windowScope?.branches !== branches || windowScope.start !== viewStart || windowScope.end !== viewEnd) {
+        const rows = core.selectWindow(branches, viewStart, viewEnd);
+        windowScope = { branches, start: viewStart, end: viewEnd, rows, summary: core.dashboardStats(rows) };
+      }
+      return windowScope;
+    }
+    const pageSet = () => scope().rows;
+    const currentSummary = () => scope().summary;
+    const searchPool = () => searchInput.value.trim()
+      ? pageSet().filter(b => core.matchesQuery(b, searchInput.value))
+      : pageSet();
     /* EC-008-AC03: 起点未知但有来源身份（action_url 或 workflow）的批次不进入时间选区S，
        但可在同页"时间未知(n)"入口找到；不计入选区分位数，详情与导出标注时间未知。
        TA-009: 未知时间仅豁免时间选窗，不豁免分支与搜索约束——列表与导出都遵守所选分支和搜索词。 */
-    const unknownTimeBranchPool = () => core.filterBranches(D.batches, selectedBranches)
+    const unknownTimeBranchPool = () => branchPool()
       .filter(b => !b.start_at && (b.action_url || (b.workflows && b.workflows.length)));
     const unknownTimePool = () => unknownTimeBranchPool().filter(b => core.matchesQuery(b, searchInput.value));
     /* ADR-007: 列表与下载复用同一个排序后的 L —— 导出集合与当前可见列表严格一致，
@@ -436,10 +458,10 @@
       if (root.openTritonDetail) root.openTritonDetail(b, candidates);
     };
 
+    all('[data-filter]').forEach(x => markSelected(x, x.dataset.filter === filter));
+    all('[data-npu-filter]').forEach(x => markSelected(x, x.dataset.npuFilter === npuFilter));
     if (initial) {
       searchInput.value = initial.search || '';
-      all('[data-filter]').forEach(x => x.classList.toggle('active', x.dataset.filter === filter));
-      all('[data-npu-filter]').forEach(x => x.classList.toggle('active', x.dataset.npuFilter === npuFilter));
       if (recovered && recovered.adjusted) {
         const windowNoticeEl = el('[data-role="windowNotice"]');
         windowNoticeEl.hidden = false;
@@ -459,6 +481,8 @@
        applied as inline style fills after the marks are in the DOM. TS28-004:
        the fill follows this record's normalized result, never a default green. */
     function paintMarks(svg) {
+      const groups = new Map();
+      marksByChart.set(svg, groups);
       svg.querySelectorAll('.mark-hit .dot').forEach(dot => {
         const mark = dot.closest('.mark-hit');
         const batch = D.batches[+mark.dataset.i];
@@ -466,6 +490,10 @@
         dot.style.fill = statusFill[result] || statusFill.unknown;
         mark.dataset.result = result;
         dot.dataset.result = result;
+        if (batch?.pr != null) {
+          if (!groups.has(batch.pr)) groups.set(batch.pr, []);
+          groups.get(batch.pr).push(mark);
+        }
       });
     }
 
@@ -517,7 +545,7 @@
       /* Marks stay at measured coordinates; overlapping records are selectable in detail. */
       ordered.forEach((b, i) => {
         const point = raw[i];
-        out += core.circleMark(b, point.x, point.y, D.batches.indexOf(b), fillFor(b.status), 'e2e', point);
+        out += core.circleMark(b, point.x, point.y, batchIndex.get(b), fillFor(b.status), 'e2e', point);
       });
       chartSvg.innerHTML = out;
       paintMarks(chartSvg);
@@ -525,7 +553,7 @@
       e2eStats.innerHTML = stats.count
         ? `<div class="selection-stat"><span>选区范围</span><strong>${spanText(viewEnd - viewStart)}</strong></div><div class="selection-stat"><span>有效样本</span><strong>${stats.count} 次</strong></div><div class="selection-stat metric"><span>平均（图内）</span><strong>${dur(stats.average)}</strong></div><div class="selection-stat metric"><span>P50（图内）</span><strong>${dur(stats.p50)}</strong></div><div class="selection-stat metric"><span>P90（图内）</span><strong>${dur(stats.p90)}</strong></div>${thresholdStat}`
         : `<div class="selection-empty">当前选区暂无已完成的有效样本</div>${thresholdStat}`;
-      bindMarks();
+      bindMarks(chartSvg);
       refreshHighlight();
     }
 
@@ -572,14 +600,14 @@
       const raw = ordered.map(b => ({ x: x(b.start_at), y: y(b.npu_queue_seconds) }));
       ordered.forEach((b, i) => {
         const point = raw[i];
-        out += core.circleMark(b, point.x, point.y, D.batches.indexOf(b), fillFor(b.status), 'npu', point);
+        out += core.circleMark(b, point.x, point.y, batchIndex.get(b), fillFor(b.status), 'npu', point);
       });
       npuChartSvg.innerHTML = out;
       paintMarks(npuChartSvg);
       npuStats.innerHTML = stats.count
         ? `<div class="selection-stat"><span>选区范围</span><strong>${spanText(viewEnd - viewStart)}</strong></div><div class="selection-stat"><span>有效样本</span><strong>${stats.count} 次</strong></div><div class="selection-stat metric"><span>平均排队</span><strong>${dur(stats.average)}</strong></div><div class="selection-stat metric"><span>P50</span><strong>${dur(stats.p50)}</strong></div><div class="selection-stat metric"><span>P90</span><strong>${dur(stats.p90)}</strong></div>`
         : '<div class="selection-empty">当前选区暂无有效的 NPU 排队样本</div>';
-      bindMarks();
+      bindMarks(npuChartSvg);
       refreshHighlight();
     }
 
@@ -587,6 +615,7 @@
     const navigatorX = (time, width) => navigatorPadding.l + (time - domainStart) / (domainEnd - domainStart)
       * (width - navigatorPadding.l - navigatorPadding.r);
 
+    let overviewRows, overviewWidth;
     function drawNavigator() {
       const rows = branchPool();
       const measuredW = navSvg.clientWidth;
@@ -595,21 +624,25 @@
       const x = time => navigatorX(time, W);
       const plotH = H - p.t - p.b;
       navSvg.setAttribute('viewBox', `0 0 ${W} ${H}`);
-      navOverview.setAttribute('viewBox', `0 0 ${W} ${H}`);
       /* REQ-027 AC03: remember which navigator control held focus before the
          innerHTML rebuild replaces it. */
       const activeMode = navSvg.contains(document.activeElement) && document.activeElement.dataset
         ? document.activeElement.dataset.drag : null;
-      let out = `<rect class="nav-bg" x="${p.l}" y="${p.t}" width="${W - p.l - p.r}" height="${plotH}" rx="2"/>`;
-      /* REQ-017: the navigator maps only valid durations onto its height axis. */
-      const navRows = rows.filter(b => core.validDuration(b.duration_seconds));
-      const max = Math.max(1, ...navRows.map(b => b.duration_seconds));
-      navRows.forEach(b => {
-        const cy = p.t + plotH - b.duration_seconds / max * (plotH - 5) - 2;
-        out += `<circle class="nav-point" cx="${x(+new Date(b.start_at))}" cy="${cy}" r="1.6" style="fill:${fillFor(b.status)}"/>`;
-      });
-      navOverview.innerHTML = out;
-      out = '';
+      if (overviewRows !== rows || overviewWidth !== W) {
+        overviewRows = rows;
+        overviewWidth = W;
+        navOverview.setAttribute('viewBox', `0 0 ${W} ${H}`);
+        let background = `<rect class="nav-bg" x="${p.l}" y="${p.t}" width="${W - p.l - p.r}" height="${plotH}" rx="2"/>`;
+        /* REQ-017: the navigator maps only valid durations onto its height axis. */
+        const navRows = rows.filter(b => core.validDuration(b.duration_seconds));
+        const max = Math.max(1, ...navRows.map(b => b.duration_seconds));
+        navRows.forEach(b => {
+          const cy = p.t + plotH - b.duration_seconds / max * (plotH - 5) - 2;
+          background += `<circle class="nav-point" cx="${x(+new Date(b.start_at))}" cy="${cy}" r="1.6" style="fill:${fillFor(b.status)}"/>`;
+        });
+        navOverview.innerHTML = background;
+      }
+      let out = '';
       const sx = x(viewStart), ex = x(viewEnd);
       out += `<rect class="nav-dim" x="${p.l}" y="${p.t}" width="${Math.max(0, sx - p.l)}" height="${plotH}"/>`;
       out += `<rect class="nav-dim" x="${ex}" y="${p.t}" width="${Math.max(0, W - p.r - ex)}" height="${plotH}"/>`;
@@ -632,9 +665,14 @@
       updateRangeReadout();
     }
 
+    function markSelected(button, selected) {
+      button.classList.toggle('active', selected);
+      button.setAttribute('aria-pressed', String(selected));
+    }
+
     function updateRangeReadout() {
       const hours = Math.round((viewEnd - viewStart) / HOUR);
-      all('[data-hours]').forEach(b => b.classList.toggle('active', Math.abs(Number(b.dataset.hours) - hours) < 1 && Math.abs(viewEnd - domainEnd) < 60000));
+      all('[data-hours]').forEach(b => markSelected(b, Math.abs(Number(b.dataset.hours) - hours) < 1 && Math.abs(viewEnd - domainEnd) < 60000));
       selectedRangeEl.textContent = `${fmtDate(viewStart)} — ${fmtDate(viewEnd)}`;
       rangeCountEl.textContent = spanText(viewEnd - viewStart);
     }
@@ -728,6 +766,10 @@
       for (const branch of selectedBranches) if (!(branch in counts)) rows.push([branch, null]);
       branchOptionsEl.innerHTML = rows
         .map(([branch, count]) => `<label class="branch-option"><input type="checkbox" value="${esc(branch)}" ${selectedBranches.has(branch) ? 'checked' : ''}><b>${esc(branch)}</b><span>${count == null ? '本快照无批次' : count}</span></label>`).join('');
+      syncBranchSelection();
+    }
+
+    function syncBranchSelection() {
       branchSummaryEl.textContent = selectedBranches.size ? `合入分支：已选 ${selectedBranches.size} 项` : '合入分支：全部';
       syncBranchBadge([...selectedBranches]);
     }
@@ -838,12 +880,12 @@
         <div class="tip-hint">${evidence}${model.missing.length ? ' · 证据缺口：' + esc(model.missing.join('；')) : ''}</div>`;
     }
 
+    function marksForPr(pr) {
+      return [...marksByChart.values()].flatMap(groups => groups.get(pr) || []);
+    }
+
     function visibleSamePrCount(pr) {
-      if (pr == null) return 0;
-      return new Set(all('.mark-hit').filter(mark => {
-        const batch = D.batches[+mark.dataset.i];
-        return batch && batch.pr === pr;
-      }).map(mark => mark.dataset.i)).size;
+      return new Set(marksForPr(pr).map(mark => mark.dataset.i)).size;
     }
 
     function modelFor(batch, kind) {
@@ -856,16 +898,12 @@
     }
 
     function clearHighlight() {
-      highlightMarks.forEach(entry => {
-        const dot = entry.dot;
-        if (!dot) return;
+      highlightMarks.forEach(({ mark, dot, source }) => {
         dot.setAttribute('r', '3.5');
-        if (entry.source) {
+        if (source) {
           dot.removeAttribute('stroke');
           dot.removeAttribute('stroke-width');
         }
-      });
-      all('.mark-hit').forEach(mark => {
         mark.classList.toggle('is-pr', false);
         mark.classList.toggle('is-pr-source', false);
       });
@@ -878,11 +916,9 @@
        points only enlarge themselves. */
     function applyHighlight(pr, sourceMark) {
       clearHighlight();
-      all('.mark-hit').forEach(mark => {
-        const batch = D.batches[+mark.dataset.i];
-        if (!batch) return;
-        const match = pr != null && batch.pr === pr;
-        if (!match && mark !== sourceMark) return;
+      const marks = new Set(marksForPr(pr));
+      if (sourceMark) marks.add(sourceMark);
+      marks.forEach(mark => {
         const dot = mark.querySelector('.dot');
         if (!dot) return;
         dot.setAttribute('r', '7');
@@ -893,7 +929,7 @@
         }
         mark.classList.add('is-pr');
         if (source) mark.classList.add('is-pr-source');
-        highlightMarks.push({ dot, source });
+        highlightMarks.push({ mark, dot, source });
       });
       /* '∅' keeps an unknown-PR self-highlight alive across a redraw; plain
          null still means "no active group". */
@@ -996,8 +1032,8 @@
         +mark.dataset.x, +mark.dataset.y).map(i => D.batches[i]);
     }
 
-    function bindMarks() {
-      all('.mark-hit').forEach(mark => {
+    function bindMarks(svg) {
+      svg.querySelectorAll('.mark-hit').forEach(mark => {
         const b = D.batches[+mark.dataset.i];
         if (!b) return;
         const kind = mark.dataset.kind === 'npu' ? 'npu' : 'e2e';
@@ -1030,6 +1066,7 @@
         };
         mark.onclick = e => {
           e.stopPropagation();
+          if (tipPinned && currentTipBatch === b && currentTipKind === kind) { hideTip(mark); return; }
           hideTip();
           if (kind !== 'npu' && root.openTritonDetail) { openDetail(b, candidatesFor(mark, b)); return; }
           /* TS28-002/3.2: explicit NPU click pins this identity; hovering other
@@ -1044,6 +1081,7 @@
           if (e.key === 'Escape') { e.preventDefault(); hideTip(mark); return; }
           if (e.key !== 'Enter' && e.key !== ' ') return;
           e.preventDefault();
+          if (tipPinned && currentTipBatch === b && currentTipKind === kind) { hideTip(mark); return; }
           hideTip();
           if (kind !== 'npu' && root.openTritonDetail) { openDetail(b, candidatesFor(mark, b)); return; }
           tipPinned = true;
@@ -1097,20 +1135,69 @@
     }
 
     function rowHtml(b, groupKey, reasons = []) {
-      /* REQ-028 AC01: the expansion entry is a named button that declares its
-         expanded state and controlled region; the row surface keeps working
-         as a mouse shortcut through the row-main click handler. */
+      /* The dashboard opens the shared dialog. The standalone view still
+         exposes its own inline disclosure when the dialog is unavailable. */
       const ids = core.rowDomIds(esc(b.id), groupKey);
-      return `<article class="row" id="${ids.rowId}" data-batch-id="${esc(b.id)}"><div class="row-main"><button type="button" class="row-toggle" aria-expanded="false" aria-controls="${ids.detailId}" aria-label="${esc(core.markLabel(b, 'e2e'))}"><svg class="icon" aria-hidden="true"><use href="#i-chevron-right"/></svg></button><div>${identityHtml(b)}<div class="sub">${esc((b.sha || '未知').slice(0, 7))}${b.kind === 'rerun' ? ' · 重跑' : ''}</div></div><div class="title">${esc(b.title)}<div class="sub reasons">${reasons.map(reason => `<span class="pill">${esc(reason)}</span>`).join(' · ')}</div><div class="sub">${esc(b.author || '未知作者')} · ${esc(b.branch || '未知来源')} → ${esc(b.base_branch)}</div></div><div class="status ${esc(b.status)}">${statusLabels[b.status] || esc(b.status)}</div><div class="sub">${b.start_at ? fmtDate(b.start_at) : '起点未知'}</div><div class="duration">${core.sampleEligible(b) ? '' : '已观测 '}${dur(b.duration_seconds)}${b.approximate ? '*' : ''}${qualificationHtml(b)}</div><div class="critical">${b.status === 'running' ? '仍在等待 / 执行：' : '最后结束：'}${esc(b.critical_workflow || '未知')}</div></div><div class="detail" id="${ids.detailId}"><div class="detail-meta">起点：${b.start_at ? fmtDate(b.start_at) + '（' + core.startSourceLabel(b) + '）' : '无本次起点证据，E2E 留空'} · 合入分支：${esc(b.base_branch)} · ${b.end_at ? '结束：' + fmtDate(b.end_at) : '截至采集时间仍未结束'}</div>${(b.missing || []).map(x => `<div class="notice">${esc(x)}</div>`).join('')}${(b.workflows || []).map(w => wfHtml(w, b)).join('')}</div></article>`;
+      const action = root.openTritonDetail
+        ? 'aria-haspopup="dialog"'
+        : `aria-expanded="false" aria-controls="${ids.detailId}"`;
+      return `<article class="row" id="${ids.rowId}" data-batch-id="${esc(b.id)}"><div class="row-main"><button type="button" class="row-toggle" ${action} aria-label="${esc(core.markLabel(b, 'e2e'))}"><svg class="icon" aria-hidden="true"><use href="#i-chevron-right"/></svg></button><div>${identityHtml(b)}<div class="sub">${esc((b.sha || '未知').slice(0, 7))}${b.kind === 'rerun' ? ' · 重跑' : ''}</div></div><div class="title">${esc(b.title)}<div class="sub reasons">${reasons.map(reason => `<span class="pill">${esc(reason)}</span>`).join(' · ')}</div><div class="sub">${esc(b.author || '未知作者')} · ${esc(b.branch || '未知来源')} → ${esc(b.base_branch)}</div></div><div class="status ${esc(b.status)}">${statusLabels[b.status] || esc(b.status)}</div><div class="sub">${b.start_at ? fmtDate(b.start_at) : '起点未知'}</div><div class="duration">${core.sampleEligible(b) ? '' : '已观测 '}${dur(b.duration_seconds)}${b.approximate ? '*' : ''}${qualificationHtml(b)}</div><div class="critical">${b.status === 'running' ? '仍在等待 / 执行：' : '最后结束：'}${esc(b.critical_workflow || '未知')}</div></div>${root.openTritonDetail ? '' : `<div class="detail" id="${ids.detailId}"></div>`}</article>`;
+    }
+
+    function fullListRow(batch) {
+      if (!allRowMarkup.has(batch)) allRowMarkup.set(batch, rowHtml(batch, 'all'));
+      return allRowMarkup.get(batch);
+    }
+
+    function inlineDetail(b) {
+      return `<div class="detail-meta">起点：${b.start_at ? fmtDate(b.start_at) + '（' + core.startSourceLabel(b) + '）' : '无本次起点证据，E2E 留空'} · 合入分支：${esc(b.base_branch)} · ${b.end_at ? '结束：' + fmtDate(b.end_at) : '截至采集时间仍未结束'}</div>${(b.missing || []).map(x => `<div class="notice">${esc(x)}</div>`).join('')}${(b.workflows || []).map(w => wfHtml(w, b)).join('')}`;
+    }
+
+    const rowChunkSize = 160;
+    let pendingRows = 0;
+
+    function renderEntryRows(entries, activeRowId) {
+      const records = [...entries.values()];
+      const title = showAll ? '全部批次' : '关注批次';
+      const markup = entry => showAll
+        ? fullListRow(entry.batch)
+        : rowHtml(entry.batch, 'priority', [...entry.reasons]);
+      // The first rows paint immediately. Yield between the remaining batches
+      // so broad searches and uninterrupted scrolling can share a frame.
+      const chunked = records.length > rowChunkSize && !activeRowId;
+      const limit = chunked ? rowChunkSize : records.length;
+      const content = records.length
+        ? records.slice(0, limit).map(markup).join('')
+        : '<div class="empty">当前没有匹配批次</div>';
+      attentionEl.innerHTML = `<div class="group-title">${title}<span class="count">${records.length}</span></div><div class="rows"${chunked ? ' aria-busy="true"' : ''}>${content}</div>`;
+      if (!chunked) {
+        restoreListFocus(activeRowId);
+        return;
+      }
+
+      const rows = attentionEl.querySelector('.rows');
+      let offset = limit;
+      const append = () => {
+        rows.insertAdjacentHTML('beforeend', records.slice(offset, offset + rowChunkSize).map(markup).join(''));
+        offset += rowChunkSize;
+        if (offset < records.length) pendingRows = raf(append);
+        else {
+          pendingRows = 0;
+          rows.removeAttribute('aria-busy');
+        }
+      };
+      pendingRows = raf(append);
     }
 
     function renderRows() {
+      caf(pendingRows);
+      pendingRows = 0;
       syncUrl();
       const summary = currentSummary();
       const unknownPool = unknownTimePool();
       const unknownBranchPool = unknownTimeBranchPool();
       unknownTimeBtn.textContent = `时间未知${unknownBranchPool.length ? `(${unknownBranchPool.length})` : ''}`;
-      unknownTimeBtn.classList.toggle('active', unknownTime);
+      markSelected(unknownTimeBtn, unknownTime);
       showAllBtn.textContent = showAll ? '返回关注列表' : '查看全部批次';
       /* REQ-028 AC03: the innerHTML swaps below destroy the focused row;
          remember it so focus can return to the same row's toggle when it
@@ -1124,7 +1211,6 @@
         const rows = unknownPool.slice().sort((a, b) => +new Date(b.end_at || D.window_end) - +new Date(a.end_at || D.window_end));
         priorityNoteEl.textContent = `${rows.length} 个批次起点未知但有来源身份，不计入选区分位数；详情与导出标注时间未知。`;
         attentionEl.innerHTML = `<div class="group-title">时间未知<span class="count">${rows.length}</span></div><div class="rows">${rows.length ? rows.map(b => rowHtml(b, 'unknown', ['起点未知'])).join('') : '<div class="empty">当前没有起点未知且带来源身份的批次</div>'}</div>`;
-        bindRowClicks();
         restoreListFocus(activeRowId);
         return;
       }
@@ -1143,24 +1229,23 @@
         ? new Map(pool.slice().sort((a, b) => +new Date(b.start_at) - +new Date(a.start_at)).map(batch => [batch.id, { batch, reasons: new Set() }]))
         : attentionEntries();
       priorityNoteEl.textContent = core.attentionNote(summary.valid);
-      attentionEl.innerHTML = `<div class="group-title">${showAll ? '全部批次' : '关注批次'}<span class="count">${entries.size}</span></div><div class="rows">${entries.size ? [...entries.values()].map(entry => rowHtml(entry.batch, showAll ? 'all' : 'priority', [...entry.reasons])).join('') : '<div class="empty">当前没有匹配批次</div>'}</div>`;
-      bindRowClicks();
-      restoreListFocus(activeRowId);
+      renderEntryRows(entries, activeRowId);
     }
 
     /* REQ-028 AC01/AC02: every listed row opens the unified detail; a link inside
        a row navigates without also opening the detail. */
-    function bindRowClicks() {
-      all('.row').forEach(row => {
-        const main = row.querySelector('.row-main');
-        main.onclick = e => {
-          if (e.target.closest('a')) return; /* REQ-028 AC02: activating a link navigates, it must not also open the detail */
-          const b = D.batches.find(x => String(x.id) === row.dataset.batchId);
-          if (b && root.openTritonDetail) openDetail(b);
-          else setRowOpen(row, !row.classList.contains('open'));
-        };
-      });
-    }
+    attentionEl.onclick = e => {
+      if (e.target.closest('a')) return;
+      const row = e.target.closest('.row-main')?.closest('.row');
+      if (!row) return;
+      const batch = batchById.get(row.dataset.batchId);
+      if (!batch) return;
+      if (root.openTritonDetail) { openDetail(batch); return; }
+      const open = !row.classList.contains('open');
+      const detail = row.querySelector('.detail');
+      if (open && !detail.firstElementChild) detail.innerHTML = inlineDetail(batch);
+      setRowOpen(row, open);
+    };
 
     /* REQ-028 AC01: aria-expanded always mirrors the visible open state. */
     function setRowOpen(row, open) {
@@ -1232,17 +1317,17 @@
     /* ---- 交互绑定 ---- */
     el('[data-role="e2eFilters"]').onclick = e => {
       const btn = e.target.closest('[data-filter]');
-      if (!btn) return;
+      if (!btn || filter === btn.dataset.filter) return;
       filter = btn.dataset.filter;
-      all('[data-filter]').forEach(x => x.classList.toggle('active', x === btn));
+      all('[data-filter]').forEach(x => markSelected(x, x === btn));
       clearHover();
       draw(); syncUrl();
     };
     el('[data-role="npuFilters"]').onclick = e => {
       const btn = e.target.closest('[data-npu-filter]');
-      if (!btn) return;
+      if (!btn || npuFilter === btn.dataset.npuFilter) return;
       npuFilter = btn.dataset.npuFilter;
-      all('[data-npu-filter]').forEach(x => x.classList.toggle('active', x === btn));
+      all('[data-npu-filter]').forEach(x => markSelected(x, x === btn));
       clearHover();
       drawNpu(); syncUrl();
     };
@@ -1318,7 +1403,7 @@
       if (!e.target.matches('input[type=checkbox]')) return;
       if (e.target.checked) selectedBranches.add(e.target.value);
       else selectedBranches.delete(e.target.value);
-      renderBranchOptions();
+      syncBranchSelection();
       updateGlobal();
     };
     el('[data-role="clearBranches"]').onclick = () => { selectedBranches.clear(); renderBranchOptions(); updateGlobal(); };
@@ -1341,6 +1426,7 @@
     active = {
       destroy() {
         caf(redrawRaf);
+        caf(pendingRows);
         if (cardObserver) cardObserver.disconnect();
         clearTimeout(tipTimer);
         clearHighlight();
@@ -1355,6 +1441,7 @@
         }
         navDrag = null;
         navSvg.onpointerdown = navSvg.onpointermove = navSvg.onpointerup = navSvg.onpointercancel = navSvg.onlostpointercapture = navSvg.onkeydown = null;
+        attentionEl.onclick = null;
         clearInterval(freshTimer);
         clearTimeout(tipTimer);
         window.removeEventListener('resize', onResize);

@@ -100,10 +100,11 @@ test('[BASIC-006] list and batch entities converge on one detail; representative
   // Batch-entity entry → the same unified detail, with the clicked batch expanded.
   await page.goto('./#ubs/repo/ubs-engine');
   await page.locator('#entity').selectOption('batches');
-  await expect(page.locator('#prRows tr[data-batch]').first()).toBeVisible();
-  await page.locator('#prRows tr[data-batch]').first().click();
+  const longestBatch = page.locator('#prRows tr[data-batch]').first();
+  await expect(longestBatch).toContainText('Trigger #5');
+  await longestBatch.click();
   await expect(dialog).toBeVisible();
-  await expect(dialog.locator('details[data-batch-url]').first()).toHaveAttribute('open', '');
+  await expect(dialog.locator('details[data-batch-url$="/key/5/"]')).toHaveAttribute('open', '');
   await page.locator('#closeDetail').click();
   await expect(dialog).toBeHidden();
 });

@@ -49,11 +49,28 @@ const SORT_OPTIONS={batches:[['duration','E2E 从长到短'],['start','开始时
 function setEntitySort(ent,desired){const key=ent==='batches'?'batches':'prs',opts=SORT_OPTIONS[key],vals=opts.map(o=>o[0]);if(desired==='created')desired='submitted';$('sort').innerHTML=opts.map(o=>`<option value="${o[0]}">${o[1]}</option>`).join('');$('sort').value=vals.includes(desired)?desired:vals[0];}
 function renderEntityChrome(){const batch=entity==='batches',prev=$('sort').value;$('entity').value=entity;$('recordTitle').textContent=batch?'执行批次明细':'PR 效率明细';$('recordHint').textContent=batch?'专家执行批次视图：按 E2E 从长到短；点击批次进入其 PR 详情':'默认按代表 E2E 从长到短；点击 PR 展开提交、重跑与子任务';$('tableMetric').hidden=batch;$('export').hidden=batch;setEntitySort(entity,prev);$('recordHead').innerHTML=batch?'<tr><th>批次 / PR</th><th>状态</th><th>开始时间</th><th>E2E</th><th>排队</th><th></th></tr>':'<tr><th>PR / 提交时间</th><th>状态</th><th>触发方式 / 执行次数<small>平台事件数</small></th><th>批次结果<small>成功 / 失败 / 不完整</small></th><th>E2E <small>代表批次</small></th><th class="num">x86 <small>代表批次</small></th><th class="num">ARM <small>代表批次</small></th><th class="num">DT <small>代表批次</small></th><th></th></tr>';}
 function renderBatchTable(){const pages=Math.max(1,Math.ceil(batchList.length/pageSize));page=Math.min(page,pages);const rows=batchList.slice((page-1)*pageSize,page*pageSize);$('prCount').textContent=batchList.length;$('prRows').innerHTML=rows.map(b=>`<tr data-batch="${esc(b.batch_id)}" data-batch-pr="${b.pr}"><td><button class="pr-title" title="${esc(b.title)}"><b>#${b.pr}</b>${esc(b.title)}</button><small class="pr-meta">Trigger #${esc(b.number??'—')} · ${date(b.start_at)}</small></td><td>${pill(b.status)}</td><td>${date(b.start_at)}</td><td><div class="metric-value">${minute(b.duration_ms)}</div><small class="sample">E2E</small></td><td><div class="metric-value">${minute(b.queue_ms)}</div><small class="sample">排队</small></td><td><svg class="icon icon-sm" style="color:var(--text-3)" aria-hidden="true"><use href="#i-chevron-right"/></svg></td></tr>`).join('')||'<tr><td colspan="6"><div class="empty">当前无匹配批次，请调整筛选条件。</div></td></tr>';$('prRows').querySelectorAll('tr[data-batch]').forEach(r=>r.onclick=()=>openDetail(Number(r.dataset.batchPr),r.dataset.batch));$('pageInfo').textContent=`${page} / ${pages}`;$('prev').disabled=page<=1;$('next').disabled=page>=pages;const label={duration:'E2E 从长到短；未知最后，同值按批次身份',start:'开始时间从新到旧',queue:'排队从长到短'};$('rowInfo').textContent=`显示 ${batchList.length?(page-1)*pageSize+1:0}–${Math.min(page*pageSize,batchList.length)} / ${batchList.length} 条 · ${label[$('sort').value]||''}`;}
-function render(){renderFilterAction();if(view==='ubs'){renderRepositories();return}if(view!=='ubs-repo')return;if(!snapshot)return;const f=readFilters(),analysisSet=Metrics.filterPRs(snapshot.prs,{state:''}),listSet=Metrics.filterPRs(analysisSet,f);renderActiveConditions(analysisSet);const prSort=entity==='batches'?'e2e':$('sort').value;filtered=Metrics.sortPRs(Metrics.searchPRs(listSet,f.query),prSort,snapshot?.meta?.end_ms);batchList=entity==='batches'?buildBatchList(listSet,f.query):[];const metricCache=new Map(filtered.map(p=>[p.number,Metrics.metrics(p.batches)]));const bs=analysisSet.flatMap(p=>p.batches),s=Metrics.aggregate(analysisSet),c=counts(bs),done=c.success+c.failure,pc=Object.fromEntries(Object.keys(stateName).map(k=>[k,analysisSet.filter(p=>p.state===k).length]));
- const sample=z=>`${z.n} 个有效 PR 样本${z.n===1?' · 样本不足':''}`;
+function renderRepoAnalysis(){
+ const analysisSet=snapshot.prs;
+ const s=Metrics.aggregate(analysisSet);
+ const c=counts(analysisSet.flatMap(p=>p.batches));
  $('kpis').innerHTML=kpiHTML(analysisSet);
  const pct=analysisSet.length?s.e2e.n/analysisSet.length*100:0;$('coverage').innerHTML=`<strong><svg class="icon icon-sm" aria-hidden="true"><use href="#i-target"/></svg> PR 有效覆盖 ${num(pct,1)}% (${s.e2e.n}/${analysisSet.length})</strong><span class="track"><i style="width:${pct}%"></i></span><span>辅助：全部批次结果 · 成功 ${c.success} · 失败 ${c.failure} · 执行中 ${c.running} · 不完整 ${c.incomplete}</span>`;
- drawTrend(analysisSet);drawTasks(s);renderEntityChrome();if(entity==='batches')renderBatchTable();else renderTable(metricCache);$('footerMeta').textContent=entity==='batches'?`${batchList.length} 批次 · ${analysisSet.length} PR · 采集于 ${date(Date.parse(snapshot.meta.collected_at))}`:`${filtered.length} PR · ${filtered.reduce((n,p)=>n+p.batches.length,0)} BATCHES · 采集于 ${date(Date.parse(snapshot.meta.collected_at))}`;
+ drawTrend(analysisSet);
+ drawTasks(s);
+ $('chartMetric').onchange=()=>drawTasks(s);
+}
+function render(){
+ renderFilterAction();
+ if(view==='ubs'){renderRepositories();return}
+ if(view!=='ubs-repo'||!snapshot)return;
+ const f=readFilters(),analysisSet=Metrics.filterPRs(snapshot.prs,{state:''}),listSet=Metrics.filterPRs(analysisSet,f);
+ renderActiveConditions(analysisSet);
+ const prSort=entity==='batches'?'e2e':$('sort').value;
+ filtered=Metrics.sortPRs(Metrics.searchPRs(listSet,f.query),prSort,snapshot?.meta?.end_ms);
+ batchList=entity==='batches'?buildBatchList(listSet,f.query):[];
+ if(entity==='batches')renderBatchTable();
+ else renderTable(new Map(filtered.map(p=>[p.number,Metrics.metrics(p.batches)])));
+ $('footerMeta').textContent=entity==='batches'?`${batchList.length} 批次 · ${analysisSet.length} PR · 采集于 ${date(Date.parse(snapshot.meta.collected_at))}`:`${filtered.length} PR · ${filtered.reduce((n,p)=>n+p.batches.length,0)} BATCHES · 采集于 ${date(Date.parse(snapshot.meta.collected_at))}`;
 }
 function drawTrend(prs){const groups={};for(const p of prs){const m=Metrics.metrics(p.batches);if(m.e2e_ms==null)continue;const d=date(p.created_ms,true);(groups[d]??=[]).push(m.e2e_ms)}const series=Object.keys(groups).sort().map(d=>({d,...Metrics.statsWithP50(groups[d])}));if(!series.length){$('trend').innerHTML='<div class="empty">没有可用于趋势的有效 E2E 样本</div>';return}const W=660,H=196,L=48,R=18,T=14,B=32,max=Math.max(...series.map(s=>s.p90/60000),.01)*1.15;const x=i=>L+(W-L-R)*(series.length===1?.5:i/(series.length-1)),y=v=>T+(H-T-B)*(1-v/60000/max);let svg='';for(let i=0;i<4;i++){const value=max*i/3,yy=y(value*60000);svg+=`<line class="grid-line" x1="${L}" y1="${yy}" x2="${W-R}" y2="${yy}"/><text class="axis-text" x="${L-10}" y="${yy+3}" text-anchor="end">${num(value,1)}</text>`}const points=key=>series.map((s,i)=>`${x(i)},${y(s[key])}`).join(' ');svg+=`<polygon class="area-fill" points="${x(0)},${H-B} ${points('mean')} ${x(series.length-1)},${H-B}"/><line class="guide" id="trendGuide" x1="0" x2="0" y1="${T}" y2="${H-B}" visibility="hidden"/><polyline class="p90-line" points="${points('p90')}"/><polyline class="mean-line" points="${points('mean')}"/><polyline class="median-line" points="${points('p50')}"/>`;const step=series.length>1?(W-L-R)/(series.length-1):W;series.forEach((s,i)=>{svg+=`<g class="mark-hit" tabindex="0" role="img" data-i="${i}" aria-label="日期 ${s.d} · 平均 ${minute(s.mean)} · P50 ${minute(s.p50)} · P90 ${minute(s.p90)} 分钟 · n=${s.n}"><rect class="hit-area" x="${Math.max(L,x(i)-step/2)}" y="${T}" width="${step}" height="${H-T-B}"/><circle class="dot" cx="${x(i)}" cy="${y(s.mean)}" r="3"/></g>`});series.forEach((s,i)=>{if(i===series.length-1||(i%Math.max(1,Math.ceil(series.length/6))===0&&i<series.length-1-Math.ceil(series.length/12)))svg+=`<text class="axis-text" x="${x(i)}" y="${H-9}" text-anchor="middle">${s.d.slice(5)}</text>`});svg+=`<rect class="dot-hit" x="${Math.max(0,L-step/2)}" y="${T}" width="${W-R-L+step}" height="${H-T-B}"/><circle class="dot" id="trendHoverDot" r="4.5" visibility="hidden"/>`;$('trend').innerHTML=`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="按 PR 创建日期统计的 E2E 平均与 P90 趋势">${svg}</svg><div class="chart-tip" hidden></div>`;const svgEl=$('trend').querySelector('svg'),tip=$('trend').querySelector('.chart-tip'),hoverDot=$('trendHoverDot'),guide=$('trendGuide');const showTip=i=>{const s=series[i],cx=x(i),cy=y(s.mean);hoverDot.setAttribute('cx',cx);hoverDot.setAttribute('cy',cy);hoverDot.setAttribute('visibility','visible');guide.setAttribute('x1',cx);guide.setAttribute('x2',cx);guide.setAttribute('visibility','visible');tip.hidden=false;tip.innerHTML=`${s.d}<br>平均 <b>${minute(s.mean)}</b> · P50 <b>${minute(s.p50)}</b> · P90 <b>${minute(s.p90)}</b> 分钟<br>n=${s.n}`;const box=$('trend').getBoundingClientRect(),wpx=cx/W*box.width;let left=wpx+12;if(left+160>box.width)left=wpx-172;tip.style.left=Math.max(0,left)+'px';tip.style.top=Math.max(8,cy/H*box.height-14)+'px'},hideTip=()=>{tip.hidden=true;hoverDot.setAttribute('visibility','hidden');guide.setAttribute('visibility','hidden')};svgEl.addEventListener('mousemove',e=>{const r=svgEl.getBoundingClientRect(),px=(e.clientX-r.left)/r.width*W;let i=Math.round((px-L)/step);i=Math.max(0,Math.min(series.length-1,i));showTip(i)});svgEl.addEventListener('mouseleave',hideTip);svgEl.addEventListener('focusin',e=>{const g=e.target.closest&&e.target.closest('.mark-hit');if(g)showTip(+g.dataset.i)});svgEl.addEventListener('focusout',e=>{if(e.target.closest&&e.target.closest('.mark-hit'))hideTip()});}
 function drawTasks(s){const field=$('chartMetric').value;const max=Math.max(...['x86','arm','dt'].map(k=>Math.max(s[k][field].p90||0,s[k][field].mean||0)),1)*1.15;$('taskChart').innerHTML=['x86','arm','dt'].map(k=>{const z=s[k][field];return `<div class="task-bar"><div class="task-bar-head"><span>${taskName[k]}</span><small>${minute(z.mean)} / ${minute(z.p90)} <span title="有效样本数">· n=${z.n}</span></small></div><div class="bar-track" title="平均 ${exact(z.mean)} / P90 ${exact(z.p90)}"><div class="bar-fill" style="width:${(z.mean||0)/max*100}%"></div>${z.p90!=null?`<i class="bar-tick" style="left:${z.p90/max*100}%"></i>`:''}</div></div>`}).join('');}
@@ -72,19 +89,81 @@ function updateFreshness(){const t=freshnessText();$('freshness').textContent=t?
    workflow/attempt → jobs → source evidence), so list/chart/attention can all
    converge on one dialog. Unknown/qualified-out records stay locatable and the
    original workflow/attempt structure and evidence are preserved. */
-function tritonBatchDetailHTML(b){const TC=window,w0=(b.workflows&&b.workflows[0])||{},dMin=ms=>Units.minutes(ms==null?null:ms),tStatus={success:'成功',failure:'失败',running:'执行中',cancelled:'取消',unknown:'未知'};const identity=b.pr!=null?`<b class="pr">PR #${b.pr}</b>${b.title?` · ${esc(b.title)}`:''}`:`<span class="pr">未知 PR 身份 · Run #${esc(w0.id||b.id)} · attempt ${esc(w0.attempt||1)}</span>`;const exclReasons={unresolved_pr_batch_identity:'PR 与提交批次身份未确认',running_observation:'执行中观测',non_sample_result:'当前结果不属完成样本',outside_integration_tests:'辅助检查，不属于 Integration Tests E2E',rerun_queue_start_unknown:'重跑前置排队起点未知，仅展示本 attempt 已观测跨度',legacy_metric_unverified:'旧口径尚未重新采集，不纳入 E2E',invalid_or_missing_duration:'时长证据无效或缺失'};const eligible=TC.sampleEligible?TC.sampleEligible(b):true;const excl=eligible?null:(exclReasons[b.e2e_exclusion_reason||(b.pr==null?'unresolved_pr_batch_identity':'non_sample_result')]||b.e2e_exclusion_reason);const sec=b.duration_seconds!=null?b.duration_seconds:null;const exactSec=sec==null?null:Units.exact(sec*1000);const durTxt=(eligible?'':'已观测 ')+dMin(sec==null?null:sec*1000)+(b.approximate?'*':'')+(exactSec!=null?` · 源精确值 ${exactSec}`:'');const startTxt=b.start_at?`${date(Date.parse(b.start_at))}${b.start_source?'（'+(TC.startSourceLabel?TC.startSourceLabel(b):esc(b.start_source))+'）':''}`:'无本次起点证据，E2E 留空';const endTxt=b.end_at?`结束：${date(Date.parse(b.end_at))}`:(b.status==='running'?'截至采集时间仍未结束':'完成端点证据不足');const evidence=`Triton 运行记录 · 采集于 ${window.tritonPayload&&window.tritonPayload.collected_at?date(Date.parse(window.tritonPayload.collected_at)):'—'} · Integration Tests E2E（单次 workflow 创建→最后 job 完成，含排队；并行不相加）；整套门禁时长未确定`;const focusDefs=[['a3-py310','A3 · py3.10'],['a3-py311','A3 · py3.11'],['a5-py312','A5 · py3.12']];const jobsHtml=focusDefs.map(([key,label])=>{const j=(b.focus_jobs||[]).find(x=>x.key===key);return j?`<div class="tip-job">${j.url?link(j.url,esc(label)):`<span class="link">${esc(label)}</span>`}<span>${j.status==='completed'?(j.conclusion==='success'?'完成':'异常'):esc(j.status||'未知')}</span><span>排队 ${dMin(j.wait_seconds==null?null:j.wait_seconds*1000)}${j.wait_seconds!=null?`（${Units.exact(j.wait_seconds*1000)}）`:''} · 执行 ${dMin(j.run_seconds==null?null:j.run_seconds*1000)}${j.run_seconds!=null?`（${Units.exact(j.run_seconds*1000)}）`:''}</span></div>`:`<div class="tip-job"><b>${esc(label)}</b><span class="missing">未触发或未发现该任务</span></div>`;}).join('');const wfHtml=(b.workflows||[]).map(w=>{const jobs=(w.jobs||[]).length?w.jobs.map(j=>`<span class="${j.conclusion==='failure'?'failed':''}">${esc(j.name)} · 等待 ${dMin(j.wait_seconds==null?null:j.wait_seconds*1000)} / 执行 ${dMin(j.run_seconds==null?null:j.run_seconds*1000)}${(j.failed_steps||[]).length?' · 失败步骤：'+j.failed_steps.map(esc).join('、'):''}</span>`).join(''):'<span>job 明细未获取</span>';return `<div class="workflow"><div class="wf-name">${link(w.url,esc(w.name)+' · attempt #'+w.attempt)}</div><div class="wf-time">${w.created_at?'发起 '+date(Date.parse(w.created_at))+' → '+(w.updated_at?'更新 '+date(Date.parse(w.updated_at)):'进行中'):''}</div><div class="jobs">${jobs}</div></div>`;}).join('');const source=b.action_url||w0.url||b.pr_url;return `<div class="detail-title"><h2>${identity}</h2>${pill(b.status,tStatus)}</div><div class="detail-meta">起点：${startTxt} · 合入分支：${esc(b.base_branch||'未知')} · ${endTxt}<br>SHA ${esc((b.sha||'未知').slice(0,7))}${b.kind==='rerun'?' · 重跑':''} · E2E 第 ${esc(b.e2e_index||1)}/${esc(b.e2e_total||1)} 次</div><div class="detail-evidence" data-role="evidence">${esc(evidence)}</div>${excl?`<div class="batch-issues">E2E 排除：${esc(excl)}</div>`:''}${(b.missing||[]).length?`<div class="batch-issues">${b.missing.map(esc).join('<br>')}</div>`:''}<section class="event-group"><div class="event-heading"><strong>GitHub Actions</strong><span>${(b.workflows||[]).length} workflow/attempt</span></div>${wfHtml||'<div class="batch-context">workflow 明细未获取</div>'}</section><section class="event-group"><div class="event-heading"><strong>重点任务</strong></div>${jobsHtml}</section><div class="detail-footer"><span>Integration Tests E2E ${durTxt}</span>${source?` · ${link(source,'打开 GitHub Actions')}`:''}</div>`;}
-function tritonHistoryHTML(b,candidates){
- const groups=window.prHistory(window.tritonPayload?.batches||[],b);
- const item=row=>`<button type="button" class="history-choice" data-history-id="${esc(row.id)}" aria-pressed="${row.id===b.id}">${esc((row.sha||'未知 SHA').slice(0,7))} · ${esc(row.action_name||row.workflows?.[0]?.name||'运行')} · attempt ${esc(row.workflows?.[0]?.attempt||1)} · ${row.start_at?date(Date.parse(row.start_at)):'时间未知'} · ${Units.minutes(row.duration_seconds==null?null:row.duration_seconds*1000)} · ${esc(row.status)}</button>`;
- const overlap=candidates&&candidates.length>1?`<section class="pr-history"><strong>重叠位置：${candidates.length} 条记录</strong><div>${candidates.map(item).join('')}</div></section>`:'';
- return overlap+`<section class="pr-history" aria-label="PR 提交历史"><strong>已观测提交 · ${groups.length} 个 SHA</strong><p>当前快照中的 Integration Tests 运行；按首次观测排序，含选区外历史，不代表 PR 完整提交记录。</p>${groups.map((g,i)=>`<details ${g.rows.some(row=>row.id===b.id)?'open':''}><summary>提交 ${i+1} · ${esc((g.sha||'未知 SHA').slice(0,7))} · ${g.rows.length} 次运行</summary>${g.rows.map(item).join('')}</details>`).join('')}</section>`;
+function tritonBatchDetailHTML(b,collectedAt){const TC=window,w0=(b.workflows&&b.workflows[0])||{},dMin=ms=>Units.minutes(ms==null?null:ms),tStatus={success:'成功',failure:'失败',running:'执行中',cancelled:'取消',unknown:'未知'};const identity=b.pr!=null?`<b class="pr">PR #${b.pr}</b>${b.title?` · ${esc(b.title)}`:''}`:`<span class="pr">未知 PR 身份 · Run #${esc(w0.id||b.id)} · attempt ${esc(w0.attempt||1)}</span>`;const exclReasons={unresolved_pr_batch_identity:'PR 与提交批次身份未确认',running_observation:'执行中观测',non_sample_result:'当前结果不属完成样本',outside_integration_tests:'辅助检查，不属于 Integration Tests E2E',rerun_queue_start_unknown:'重跑前置排队起点未知，仅展示本 attempt 已观测跨度',legacy_metric_unverified:'旧口径尚未重新采集，不纳入 E2E',invalid_or_missing_duration:'时长证据无效或缺失'};const eligible=TC.sampleEligible?TC.sampleEligible(b):true;const excl=eligible?null:(exclReasons[b.e2e_exclusion_reason||(b.pr==null?'unresolved_pr_batch_identity':'non_sample_result')]||b.e2e_exclusion_reason);const sec=b.duration_seconds!=null?b.duration_seconds:null;const exactSec=sec==null?null:Units.exact(sec*1000);const durTxt=(eligible?'':'已观测 ')+dMin(sec==null?null:sec*1000)+(b.approximate?'*':'')+(exactSec!=null?` · 源精确值 ${exactSec}`:'');const startTxt=b.start_at?`${date(Date.parse(b.start_at))}${b.start_source?'（'+(TC.startSourceLabel?TC.startSourceLabel(b):esc(b.start_source))+'）':''}`:'无本次起点证据，E2E 留空';const endTxt=b.end_at?`结束：${date(Date.parse(b.end_at))}`:(b.status==='running'?'截至采集时间仍未结束':'完成端点证据不足');const evidence=`Triton 运行记录 · 采集于 ${collectedAt?date(Date.parse(collectedAt)):'—'} · Integration Tests E2E（单次 workflow 创建→最后 job 完成，含排队；并行不相加）；整套门禁时长未确定`;const focusDefs=[['a3-py310','A3 · py3.10'],['a3-py311','A3 · py3.11'],['a5-py312','A5 · py3.12']];const jobsHtml=focusDefs.map(([key,label])=>{const j=(b.focus_jobs||[]).find(x=>x.key===key);return j?`<div class="tip-job">${j.url?link(j.url,esc(label)):`<span class="link">${esc(label)}</span>`}<span>${j.status==='completed'?(j.conclusion==='success'?'完成':'异常'):esc(j.status||'未知')}</span><span>排队 ${dMin(j.wait_seconds==null?null:j.wait_seconds*1000)}${j.wait_seconds!=null?`（${Units.exact(j.wait_seconds*1000)}）`:''} · 执行 ${dMin(j.run_seconds==null?null:j.run_seconds*1000)}${j.run_seconds!=null?`（${Units.exact(j.run_seconds*1000)}）`:''}</span></div>`:`<div class="tip-job"><b>${esc(label)}</b><span class="missing">未触发或未发现该任务</span></div>`;}).join('');const wfHtml=(b.workflows||[]).map(w=>{const jobs=(w.jobs||[]).length?w.jobs.map(j=>`<span class="${j.conclusion==='failure'?'failed':''}">${esc(j.name)} · 等待 ${dMin(j.wait_seconds==null?null:j.wait_seconds*1000)} / 执行 ${dMin(j.run_seconds==null?null:j.run_seconds*1000)}${(j.failed_steps||[]).length?' · 失败步骤：'+j.failed_steps.map(esc).join('、'):''}</span>`).join(''):'<span>job 明细未获取</span>';return `<div class="workflow"><div class="wf-name">${link(w.url,esc(w.name)+' · attempt #'+w.attempt)}</div><div class="wf-time">${w.created_at?'发起 '+date(Date.parse(w.created_at))+' → '+(w.updated_at?'更新 '+date(Date.parse(w.updated_at)):'进行中'):''}</div><div class="jobs">${jobs}</div></div>`;}).join('');const source=b.action_url||w0.url||b.pr_url;return `<div class="detail-title"><h2>${identity}</h2>${pill(b.status,tStatus)}</div><div class="detail-meta">起点：${startTxt} · 合入分支：${esc(b.base_branch||'未知')} · ${endTxt}<br>SHA ${esc((b.sha||'未知').slice(0,7))}${b.kind==='rerun'?' · 重跑':''} · E2E 第 ${esc(b.e2e_index||1)}/${esc(b.e2e_total||1)} 次</div><div class="detail-evidence" data-role="evidence">${esc(evidence)}</div>${excl?`<div class="batch-issues">E2E 排除：${esc(excl)}</div>`:''}${(b.missing||[]).length?`<div class="batch-issues">${b.missing.map(esc).join('<br>')}</div>`:''}<section class="event-group"><div class="event-heading"><strong>GitHub Actions</strong><span>${(b.workflows||[]).length} workflow/attempt</span></div>${wfHtml||'<div class="batch-context">workflow 明细未获取</div>'}</section><section class="event-group"><div class="event-heading"><strong>重点任务</strong></div>${jobsHtml}</section><div class="detail-footer"><span>Integration Tests E2E ${durTxt}</span>${source?` · ${link(source,'打开 GitHub Actions')}`:''}</div>`;}
+function tritonHistoryChoiceHTML(row, selected) {
+ return `<button type="button" class="history-choice" data-history-id="${esc(row.id)}" aria-pressed="${row.id===selected.id}">${esc((row.sha||'未知 SHA').slice(0,7))} · ${esc(row.action_name||row.workflows?.[0]?.name||'运行')} · attempt ${esc(row.workflows?.[0]?.attempt||1)} · ${row.start_at?date(Date.parse(row.start_at)):'时间未知'} · ${Units.minutes(row.duration_seconds==null?null:row.duration_seconds*1000)} · ${esc(row.status)}</button>`;
 }
-function openTritonDetail(b,candidates){if(!b)return;tritonDetailBatch=b;$('exportBatchTasks').hidden=true;$('exportBatches').hidden=true;$('detailBody').innerHTML=tritonHistoryHTML(b,candidates)+tritonBatchDetailHTML(b);$('detailBody').querySelectorAll('[data-history-id]').forEach(button=>button.onclick=()=>{const next=(window.tritonPayload?.batches||[]).find(row=>String(row.id)===button.dataset.historyId);if(next){window.TritonView?.setDetailBatch(next.id);openTritonDetail(next);}});if(!$('detail').open)$('detail').showModal();$('detail').scrollTop=0;$('detail').scrollLeft=0;}
+function tritonHistoryHTML(b, batches) {
+ const groups = window.prHistory(batches, b);
+ return `<section class="pr-history" aria-label="PR 提交历史"><strong>已观测提交 · ${groups.length} 个 SHA</strong><p>当前快照中的 Integration Tests 运行；按首次观测排序，含选区外历史，不代表 PR 完整提交记录。</p>${groups.map((g,i)=>`<details ${g.rows.some(row=>row.id===b.id)?'open':''}><summary>提交 ${i+1} · ${esc((g.sha||'未知 SHA').slice(0,7))} · ${g.rows.length} 次运行</summary>${g.rows.map(row=>tritonHistoryChoiceHTML(row,b)).join('')}</details>`).join('')}</section>`;
+}
+function openTritonDetail(b, candidates) {
+ if (!b) return;
+ const dialog = $('detail'), body = $('detailBody');
+ const { batches = [], collected_at: collectedAt } = window.tritonPayload || {};
+ const overlap = candidates?.length > 1
+  ? `<section class="pr-history" data-role="tritonHistoryOverlap"><strong>重叠位置：${candidates.length} 条记录</strong><div>${candidates.map(row=>tritonHistoryChoiceHTML(row,b)).join('')}</div></section>`
+  : '';
+ tritonDetailBatch = b;
+ $('exportBatchTasks').hidden = true;
+ $('exportBatches').hidden = true;
+ body.innerHTML = overlap + `<div data-role="tritonPrHistory">${tritonHistoryHTML(b, batches)}</div><div data-role="tritonBatchEvidence">${tritonBatchDetailHTML(b, collectedAt)}</div>`;
+ const selectHistory = event => {
+  const button = event.target.closest('[data-history-id]');
+  if (!button || !tritonDetailBatch) return;
+  const next = batches.find(row => String(row.id) === button.dataset.historyId);
+  if (!next || next.id === tritonDetailBatch.id) return;
+  const scroll = dialog.scrollTop;
+  if (next.pr == null || next.pr !== tritonDetailBatch.pr) {
+   body.querySelector('[data-role="tritonPrHistory"]').innerHTML = tritonHistoryHTML(next, batches);
+  }
+  tritonDetailBatch = next;
+  window.TritonView?.setDetailBatch(next.id);
+  body.querySelectorAll('[data-history-id]').forEach(choice => {
+   choice.setAttribute('aria-pressed', String(choice.dataset.historyId === button.dataset.historyId));
+  });
+  const evidence = body.querySelector('[data-role="tritonBatchEvidence"]');
+  evidence.innerHTML = tritonBatchDetailHTML(next, collectedAt);
+  button.focus({ preventScroll: true });
+  dialog.scrollTop = scroll;
+  if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches && evidence.animate) {
+   const activeAnimations = evidence.getAnimations();
+   const style = getComputedStyle(evidence);
+   const opacity = activeAnimations.length ? Number(style.opacity) : .72;
+   activeAnimations.forEach(animation => animation.cancel());
+   evidence.animate([{ opacity }, { opacity: 1 }], {
+    duration: Number.parseFloat(style.getPropertyValue('--motion-content')),
+    easing: style.getPropertyValue('--motion-ease').trim(),
+   });
+  }
+ };
+ body.querySelectorAll('[data-role="tritonPrHistory"], [data-role="tritonHistoryOverlap"]').forEach(group => {
+  group.addEventListener('click', selectHistory);
+ });
+ if (!dialog.open) dialog.showModal();
+ dialog.scrollTop = 0;
+ dialog.scrollLeft = 0;
+}
 let closingForNavigation=false;function closeDetailContext(){if($('detail').open){closingForNavigation=true;try{$('detail').close();}finally{closingForNavigation=false;}}detailPR=null;detailRepo=null;detailSnapshot=null;detailChoice=null;tritonDetailBatch=null;if(window.TritonView?.clearDetailBatch)window.TritonView.clearDetailBatch();}
 function leaveTriton(next){if(view==='triton'&&next!=='triton'&&window.TritonView?.deactivate)window.TritonView.deactivate();}
-function markNavActive(project){document.querySelectorAll('.side-nav [data-nav]').forEach(a=>a.classList.toggle('active',a.dataset.nav===project));}
+function markNavActive(project) {
+  document.querySelectorAll('.side-nav [data-nav]').forEach(link => {
+    const current = link.dataset.nav === project;
+    link.classList.toggle('active', current);
+    link.setAttribute('aria-current', current ? 'page' : 'false');
+  });
+}
 function markNavActiveFromHash(){const route=Router.parseRoute(location.hash);if(route&&route.view==='projects'){markNavActive(route.project);return;}const raw=String(location.hash||'').replace(/^#/,'');markNavActive(raw.startsWith('triton')?'triton':'ubs');}
-function renderSideNav(){const nav=$('sideTasks');if(!nav)return;const communities=(window.Shell&&Shell.COMMUNITIES)||[{id:'ubs',label:'UBSCore',entry:'#projects/ubs/overview',icon:'i-layout-grid'},{id:'triton',label:'Triton-Ascend',entry:'#projects/triton/engineering',icon:'i-target'}];nav.innerHTML=communities.map(c=>`<a href="${esc(c.entry)}" class="nav-item" data-nav="${esc(c.id)}" title="${esc(c.label)}"><svg class="icon"><use href="#${esc(c.icon||'i-chevron-right')}"/></svg>${esc(c.label)}</a>`).join('');markNavActiveFromHash();}
+function renderSideNav(){const nav=$('sideTasks');if(!nav)return;const communities=(window.Shell&&Shell.COMMUNITIES)||[{id:'ubs',label:'UBSCore',entry:'#projects/ubs/overview',icon:'i-layout-grid'},{id:'triton',label:'Triton-Ascend',entry:'#projects/triton/engineering',icon:'i-target'}];nav.innerHTML=communities.map(c=>`<a href="${esc(c.entry)}" class="nav-item" data-nav="${esc(c.id)}" title="${esc(c.label)}"><svg class="icon"><use href="#${esc(c.icon||'i-chevron-right')}"/></svg>${esc(c.label)}</a>`).join('');nav.onclick=selectCommunity;markNavActiveFromHash();}
+function selectCommunity(event) {
+  const link = event.target.closest('[data-nav]');
+  if (!link || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  if (link.dataset.nav === (view === 'triton' ? 'triton' : 'ubs')) return;
+  event.preventDefault();
+  navigate(link.hash);
+  $('pageTitle').focus({ preventScroll: true });
+  window.scrollTo({ top: 0, behavior: 'instant' });
+}
 function unavailableProjectTask(route,reason){
  leaveTriton(null);closeDetailContext();view='unsupported';filterUndo=null;$('filters').hidden=true;document.querySelectorAll('main > .export-notice').forEach(n=>n.remove());for(const id of ['ubs-view','ubs-repo-view','triton-view'])$(id).hidden=true;$('project-task-view').hidden=false;
  $('project-task-view').innerHTML=`<h2>${esc(route.project)} · ${esc(route.task)}</h2><p role="status">${esc(reason)}</p><a class="button" href="#projects/ubs/overview">返回总览</a>`;
@@ -225,6 +304,10 @@ function applyRoute(route){
       : '无法读取看板：'+ubsIndexError+'。请重新加载快照。';
   }
   if(ubs&&!cross&&!snapshot&&repositoryIndex){$('loading').textContent=entry?.status==='failed'?'该仓库'+(entry.error||'数据不可用')+'。其他仓库与 Triton 数据不受影响。':'该仓库尚无可用快照。可查看其他仓库，或稍后重新加载。';for(const id of ['repoMain'])$(id).hidden=true;$('footerMeta').textContent=currentRepository+(entry?.status==='failed'?' · 快照读取失败':' · 未获取数据');}
+ if(repo&&snapshot){
+  renderRepoAnalysis();
+  renderEntityChrome();
+ }
  if(ubs)render();else if(domain==='triton')(tritonRecordsMode?renderTritonRecords():renderTritonView());
  updateFreshness();
 }
@@ -311,7 +394,14 @@ function toggleFilters(){
   render();
   syncRecordsUrl('push');
 }
-for(const id of ['query','state'])$(id).addEventListener(id==='query'?'input':'change',()=>{filterUndo=null;page=1;render();syncRecordsUrl(id==='query'?'replace':'push')});$('query').addEventListener('change',()=>syncRecordsUrl('push'));for(const id of ['sort','tableMetric','chartMetric'])$(id).onchange=()=>{page=1;render();if(id!=='chartMetric')syncRecordsUrl('push')};$('entity').onchange=()=>{entity=$('entity').value;page=1;render();syncRecordsUrl('push')};$('prev').onclick=()=>{page--;render();syncRecordsUrl('push')};$('next').onclick=()=>{page++;render();syncRecordsUrl('push')};$('pageSize').onchange=()=>{pageSize=Number($('pageSize').value);page=1;render();syncRecordsUrl('push')};$('export').onclick=exportPRs;$('exportBatches').onclick=exportBatches;$('exportBatchTasks').onclick=exportBatchTasks;$('closeDetail').onclick=()=>{closeDetailContext();syncRecordsUrl('replace');};$('detail').addEventListener('close',()=>{if(!$('detail').open){detailPR=null;detailSnapshot=null;detailRepo=null;detailChoice=null;tritonDetailBatch=null;if(window.TritonView?.clearDetailBatch)window.TritonView.clearDetailBatch();if(!closingForNavigation)syncRecordsUrl('replace');
+for(const id of ['query','state'])$(id).addEventListener(id==='query'?'input':'change',()=>{filterUndo=null;page=1;render();syncRecordsUrl(id==='query'?'replace':'push')});
+$('query').addEventListener('change',()=>syncRecordsUrl('push'));
+for(const id of ['sort','tableMetric'])$(id).onchange=()=>{page=1;render();syncRecordsUrl('push')};
+$('entity').onchange=()=>{entity=$('entity').value;page=1;renderEntityChrome();render();syncRecordsUrl('push')};
+$('prev').onclick=()=>{page--;render();syncRecordsUrl('push')};
+$('next').onclick=()=>{page++;render();syncRecordsUrl('push')};
+$('pageSize').onchange=()=>{pageSize=Number($('pageSize').value);page=1;render();syncRecordsUrl('push')};
+$('export').onclick=exportPRs;$('exportBatches').onclick=exportBatches;$('exportBatchTasks').onclick=exportBatchTasks;$('closeDetail').onclick=()=>{closeDetailContext();syncRecordsUrl('replace');};$('detail').addEventListener('close',()=>{if(!$('detail').open){detailPR=null;detailSnapshot=null;detailRepo=null;detailChoice=null;tritonDetailBatch=null;if(window.TritonView?.clearDetailBatch)window.TritonView.clearDetailBatch();if(!closingForNavigation)syncRecordsUrl('replace');
 if(refreshPending){
   refreshPending=false;
   const row=document.activeElement?.closest('#prRows tr[data-pr], #prRows tr[data-batch]');
@@ -321,4 +411,11 @@ if(refreshPending){
     const match=Array.from($('prRows').rows).find(next=>next.dataset[key]===row.dataset[key]);
     match?.querySelector('.pr-title')?.focus({preventScroll:true});
   }
-}}});$('detail').addEventListener('click',e=>{if(e.target===$('detail')){const r=$('detail').getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom){closeDetailContext();syncRecordsUrl('replace');}}});$('reset').onclick=toggleFilters;$('reload').onclick=()=>load(true);$('repositorySelect').onchange=()=>navigate('#ubs/repo/'+encodeURIComponent($('repositorySelect').value));$('backRepositories').onclick=()=>navigate('#projects/ubs/overview');$('repositorySort').onchange=renderRepositories;$('exportRepositories').onclick=exportRepositories;window.addEventListener('hashchange',()=>navigate(location.hash));renderSideNav();navigate(location.hash);load();
+}}});$('detail').addEventListener('click',e=>{if(e.target===$('detail')){const r=$('detail').getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom){closeDetailContext();syncRecordsUrl('replace');}}});$('reset').onclick=toggleFilters;$('reload').onclick=()=>load(true);
+$('repositorySelect').onchange=()=>navigate(Router.formatRoute({
+  view:'projects',
+  project:'ubs',
+  task:'engineering',
+  query:{repository:$('repositorySelect').value},
+}));
+$('backRepositories').onclick=()=>navigate('#projects/ubs/overview');$('repositorySort').onchange=renderRepositories;$('exportRepositories').onclick=exportRepositories;window.addEventListener('hashchange',()=>navigate(location.hash));renderSideNav();navigate(location.hash);load();

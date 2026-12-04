@@ -87,7 +87,17 @@ test('large trajectory keeps frame cadence while the selection follows the point
   await page.route('**/data/triton.json*', route => route.fulfill({ json: { ...fixture, batches } }));
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.goto('./#projects/triton/engineering');
-  await page.getByRole('button', { name: '查看全部批次' }).click();
+  const shownImmediately = await page.getByRole('button', { name: '查看全部批次' })
+    .evaluate(button => {
+      button.click();
+      return document.querySelectorAll('#triton-view .row').length;
+    });
+  expect(shownImmediately).toBeGreaterThan(0);
+  expect(shownImmediately).toBeLessThan(1600);
+  const search = page.locator('[data-role="search"]');
+  await search.fill('missing-continuity-probe');
+  await expect(page.locator('#triton-view .row')).toHaveCount(0);
+  await search.clear();
   await expect(page.locator('#triton-view .row')).toHaveCount(1600);
   const slider = page.getByRole('slider', { name: '时间范围起点' });
   await slider.scrollIntoViewIfNeeded();
@@ -156,4 +166,43 @@ test('the end handle and whole window use committed values after release', async
   await expect(page.getByRole('slider', { name: '时间范围起点' })).toHaveAttribute(
     'aria-valuenow', String(Date.parse('2026-10-06T00:00:00Z')),
   );
+});
+
+test('large records render only visible fields and keep the overview through range changes', async ({ page }) => {
+  await page.goto('./#projects/triton/engineering');
+  const record = page.locator('#triton-view .row').first();
+  await expect(record).toBeVisible();
+  await expect(record.locator('.detail > *')).toHaveCount(0);
+  await expect(record.locator('.row-toggle')).toHaveAttribute('aria-haspopup', 'dialog');
+  await record.locator('.row-toggle').click();
+  await expect(page.locator('#detail')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#detail')).toBeHidden();
+
+  const background = await page.locator('[data-role="navigatorOverview"] .nav-point').first().elementHandle();
+  await page.getByRole('button', { name: '24 小时', exact: true }).click();
+  expect(await background.evaluate(element => element.isConnected)).toBe(true);
+  await expect(page.getByRole('slider', { name: '时间范围整体窗口' })).toHaveAttribute('aria-valuetext', /1.0 天/);
+});
+
+test('activating the pinned NPU point again dismisses its card', async ({ page }) => {
+  await page.goto('./#projects/triton/engineering');
+  const mark = page.locator('[data-role="npuChart"] .mark-hit').first();
+  await mark.focus();
+  await mark.press('Enter');
+  const tip = page.locator('[data-role="tip"]');
+  await expect(tip).toHaveClass(/pinned/);
+  await mark.press('Enter');
+  await expect(tip).toBeHidden();
+  await expect(mark).toBeFocused();
+});
+
+test('changing a branch keeps keyboard focus on the checkbox', async ({ page }) => {
+  await page.goto('./#projects/triton/engineering');
+  await page.locator('[data-role="branchSummary"]').click();
+  const option = page.locator('[data-role="branchOptions"] input').first();
+  await option.focus();
+  await option.press('Space');
+  await expect(option).toBeFocused();
+  await expect(option).toBeChecked();
 });

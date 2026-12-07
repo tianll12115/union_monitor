@@ -1,0 +1,61 @@
+"""Collect the scheduled UBS Actions cohort and stage it for Pages."""
+
+import json
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from repository_store import atomic_json
+from .adapters.gitcode_actions import collect
+from .context import RunContext, iso_utc
+
+
+def scheduled_cutoff(now):
+    now = now.astimezone(timezone.utc)
+    cutoff = now.replace(hour=23, minute=30, second=0, microsecond=0)
+    return iso_utc(cutoff if now >= cutoff else cutoff - timedelta(days=1))
+
+
+def refresh(root, project, cutoff, collector=collect):
+    context = RunContext(
+        run_id=os.environ.get("GITHUB_RUN_ID", "local"),
+        code_sha=os.environ.get("GITHUB_SHA", "local"),
+        cutoff_at=cutoff,
+    )
+    project = {**project, "collector": "gitcode-actions-v1"}
+    with TemporaryDirectory(prefix="ubs-actions-publish-") as work:
+        report = collector(project, context, work)
+        if report["collection_status"] != "success" or report.get("validation_status") != "passed":
+            raise RuntimeError(report.get("error") or "Actions repository validation failed")
+        snapshot = json.loads((Path(work) / "ubs" / "snapshot.json").read_text("utf-8"))
+    web = root / "web" / "data"
+    index_file = web / "repositories.json"
+    if index_file.exists():
+        index = json.loads(index_file.read_text("utf-8"))
+    else:
+        index = {"repositories": []}
+        for repo in project["repositories"]:
+            slug = repo["repository_id"].split(":", 1)[1]
+            index["repositories"].append({
+                "name": slug.split("/")[-1], "repository": slug, "status": "pending",
+            })
+    index["actions_snapshot"] = True
+    atomic_json(web / "ubs-actions.json", snapshot)
+    atomic_json(index_file, index)
+    mirror = root / "data" / "repositories.json"
+    if mirror.exists():
+        atomic_json(mirror, index)
+    return report
+
+
+def main():
+    root = Path(__file__).resolve().parents[1]
+    catalog = json.loads((root / "catalog.json").read_text("utf-8"))
+    project = next(project for project in catalog["projects"] if project["project_id"] == "ubs")
+    report = refresh(root, project, scheduled_cutoff(datetime.now(timezone.utc)))
+    print(json.dumps(report, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

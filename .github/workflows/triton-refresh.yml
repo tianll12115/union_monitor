@@ -45,6 +45,7 @@ jobs:
             web/data/repos
             web/data/snapshot.json
             web/data/ubs-manifest.json
+            web/data/ubs-actions.json
             data/repositories.json
             data/repos
             data/snapshot.json
@@ -85,6 +86,12 @@ jobs:
             cache_count=$((cache_count+1))
           else
             fetch web/data/repositories.json /data/repositories.json && fallback_count=$((fallback_count+1)) || missing="$missing web/data/repositories.json"
+          fi
+
+          if [ -s web/data/repositories.json ] && python -c 'import json,sys; sys.exit(not json.load(open("web/data/repositories.json")).get("actions_snapshot"))'; then
+            if [ ! -s web/data/ubs-actions.json ]; then
+              fetch web/data/ubs-actions.json /data/ubs-actions.json || missing="$missing web/data/ubs-actions.json"
+            fi
           fi
 
           # ubs-engine compat snapshot, published copy (keeps /data/snapshot.json on the site).
@@ -202,6 +209,7 @@ jobs:
             web/data/repos
             web/data/snapshot.json
             web/data/ubs-manifest.json
+            web/data/ubs-actions.json
             data/repositories.json
             data/repos
             data/snapshot.json

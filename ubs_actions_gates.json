@@ -1,0 +1,100 @@
+{
+  "openeuler/ubs-engine": {
+    "effective_at": "2026-11-27T17:52:52+08:00",
+    "workflow_paths": [
+      ".gitcode/workflows/PR-pipeline_check.yml"
+    ]
+  },
+  "openeuler/ubs-comm": {
+    "effective_at": "2026-11-06T00:00:00+08:00",
+    "workflow_paths": [
+      ".gitcode/workflows/platform-gate.yml",
+      ".gitcode/workflows/PR-pipeline_gate.yml"
+    ],
+    "required_jobs": {
+      ".gitcode/workflows/PR-pipeline_gate.yml": [
+        "mark_running",
+        "issue_check",
+        "check_sca",
+        "check_anti_poisoning",
+        "validation"
+      ]
+    }
+  },
+  "openeuler/ubs-virt": {
+    "effective_at": "2026-11-06T10:22:19+08:00",
+    "workflow_paths": [
+      ".gitcode/workflows/pr-gate.yml",
+      ".gitcode/workflows/PR-pipeline_gate.yml"
+    ]
+  },
+  "openeuler/ubs-io": {
+    "effective_at": "2026-11-04T18:06:26+08:00",
+    "workflow_paths": [
+      ".gitcode/workflows/pr-gate.yml",
+      ".gitcode/workflows/PR-pipeline_gate.yml"
+    ]
+  },
+  "openeuler/ubs-mem": {
+    "effective_at": "2026-11-05T00:00:00+08:00",
+    "workflow_paths": [
+      ".gitcode/workflows/pr-gate.yml",
+      ".gitcode/workflows/PR-pipeline_gate.yml"
+    ]
+  },
+  "openeuler/OmniStateStore": {
+    "effective_at": "2026-11-06T00:00:00+08:00",
+    "workflow_paths": [
+      ".gitcode/workflows/pr-gate.yml",
+      ".gitcode/workflows/PR-pipeline_gate.yml"
+    ],
+    "required_jobs": {
+      ".gitcode/workflows/PR-pipeline_gate.yml": [
+        "mark_running",
+        "issue_check",
+        "check_sca",
+        "check_anti_poisoning",
+        "validation"
+      ]
+    }
+  },
+  "openeuler/ham": {
+    "effective_at": "2026-11-06T00:00:00+08:00",
+    "workflow_paths": [
+      ".gitcode/workflows/pr-gate.yml",
+      ".gitcode/workflows/PR-pipeline_gate.yml"
+    ],
+    "required_jobs": {
+      ".gitcode/workflows/PR-pipeline_gate.yml": [
+        "mark_running",
+        "issue_check",
+        "check_sca",
+        "check_anti_poisoning",
+        "validation"
+      ]
+    }
+  },
+  "openeuler/ubturbo": {
+    "effective_at": "2026-11-05T11:07:52+08:00",
+    "workflow_paths": [
+      ".gitcode/workflows/pr-gate.yml",
+      ".gitcode/workflows/PR-pipeline_gate.yml"
+    ]
+  },
+  "openeuler/ubs-atomic": {
+    "effective_at": "2026-11-04T00:00:00+08:00",
+    "workflow_paths": [
+      ".gitcode/workflows/pr-gate.yml",
+      ".gitcode/workflows/PR-pipeline_gate.yml"
+    ],
+    "required_jobs": {
+      ".gitcode/workflows/PR-pipeline_gate.yml": [
+        "mark_running",
+        "issue_check",
+        "check_sca",
+        "check_anti_poisoning",
+        "validation"
+      ]
+    }
+  }
+}

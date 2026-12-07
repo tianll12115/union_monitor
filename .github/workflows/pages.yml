@@ -38,6 +38,7 @@ jobs:
             web/data/repos
             web/data/snapshot.json
             web/data/ubs-manifest.json
+            web/data/ubs-actions.json
             data/repositories.json
             data/repos
             data/snapshot.json
@@ -56,12 +57,10 @@ jobs:
           restore-keys: |
             ubs-collection-v1-${{ runner.os }}-
 
-      - name: Collect all repositories
-        run: python -X utf8 collect.py --all --days 30
-
-      - name: Verify every UBS repository collection succeeded
-        run: python -X utf8 scripts/verify_collection_status.py
-
+      - name: Collect UBS GitCode Actions data
+        env:
+          GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
+        run: python -X utf8 -m monitor.publish_ubs_actions
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
@@ -87,9 +86,6 @@ jobs:
       - name: Run Node tests
         run: node --test tests/*.test.cjs
 
-      - name: Audit collected data
-        run: python -X utf8 validate.py
-
       - name: Verify UBS snapshot bundle and stamp manifest
         run: python -X utf8 validate_bundle.py --write-manifest
 
@@ -101,6 +97,7 @@ jobs:
             web/data/repos
             web/data/snapshot.json
             web/data/ubs-manifest.json
+            web/data/ubs-actions.json
             data/repositories.json
             data/repos
             data/snapshot.json

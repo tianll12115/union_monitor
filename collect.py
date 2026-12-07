@@ -62,7 +62,8 @@ def downstream(console):
     return set(found)
 
 class Client:
-    def __init__(self,cache,refresh=False,offline=False):
+    def __init__(self,cache,refresh=False,offline=False,*,gitcode_token=None):
+        self.gitcode_token=gitcode_token
         self.cache=cache;cache.mkdir(parents=True,exist_ok=True)
         self.refresh=refresh;self.offline=offline;self.lock=threading.Lock();self.last=0;self.observed_at=[]
     def get(self,url,mutable=False,env=False):
@@ -78,6 +79,8 @@ class Client:
                 self.last=time.monotonic()
             try:
                 req=urllib.request.Request(url,headers={'User-Agent':'ubs-pr-efficiency/1.0','Accept':'application/json,text/plain,*/*'})
+                if self.gitcode_token and req.type == 'https' and req.host == 'api.gitcode.com':
+                    req.add_unredirected_header('Authorization', 'Bearer '+self.gitcode_token)
                 with urllib.request.urlopen(req,timeout=40) as r:
                     body=r.read().decode('utf-8');ctype=r.headers.get('Content-Type','')
                 if 'json' in ctype:body=json.loads(body)

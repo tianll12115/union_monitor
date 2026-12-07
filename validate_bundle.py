@@ -112,6 +112,8 @@ def bundle_targets(web, index):
         expected_range = (index.get('start_ms'), index.get('end_ms')) if current_scope else None
         targets.append((snapshot, path, True, entry['repository'], expected_range))
     targets.append(('snapshot.json', web / 'snapshot.json', False, None, None))
+    if index.get('actions_snapshot') is True:
+        targets.append(('ubs-actions.json', web / 'ubs-actions.json', True, None, None))
     return targets
 
 
@@ -148,6 +150,16 @@ def verify(root, new_version=False):
             fail(f'{path} is not valid JSON: {error}')
             errors += 1
             continue
+        if rel == 'ubs-actions.json':
+            expected_repos = {'gitcode:' + entry['repository'] for entry in index['repositories']}
+            if (not isinstance(payload, dict) or payload.get('project_id') != 'ubs'
+                    or payload.get('collector') != 'gitcode-actions-v1'
+                    or payload.get('errors') != []
+                    or not isinstance(payload.get('repositories'), dict)
+                    or set(payload['repositories']) != expected_repos):
+                fail(f'{path} is not a complete UBS Actions snapshot')
+                errors += 1
+                continue
         if expected is not None:
             repository = payload.get('meta', {}).get('repository') if isinstance(payload, dict) else None
             if repository != expected:

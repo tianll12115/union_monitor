@@ -18,15 +18,15 @@ def make_context():
 
 class ResolveAdapterTests(unittest.TestCase):
     def test_catalog_adapter_now_resolves(self):
-        # The catalog maps ubs -> monitor.adapters.gitcode_jenkins, which is now
+        # The catalog maps ubs -> monitor.adapters.gitcode_actions, which is now
         # implemented; resolution returns its collect callable (never a fake).
         fn = resolve(CATALOG, CATALOG.project("ubs"))
-        self.assertEqual(fn.__module__, "monitor.adapters.gitcode_jenkins")
+        self.assertEqual(fn.__module__, "monitor.adapters.gitcode_actions")
         self.assertTrue(callable(fn))
 
     def test_entrypoint_surfaces_the_catalog_path(self):
         from monitor.adapters import entrypoint
-        self.assertEqual(entrypoint(CATALOG, CATALOG.project("ubs")), "monitor.adapters.gitcode_jenkins")
+        self.assertEqual(entrypoint(CATALOG, CATALOG.project("ubs")), "monitor.adapters.gitcode_actions")
 
 
 class CollectProjectTests(unittest.TestCase):
@@ -35,7 +35,7 @@ class CollectProjectTests(unittest.TestCase):
         # honest failed report — collect never fakes success.
         import copy
         data = copy.deepcopy(CATALOG.data)
-        data["collectors"]["gitcode-jenkins-v1"]["entrypoint"] = "monitor.adapters.no_such_adapter"
+        data["collectors"]["gitcode-actions-v1"]["entrypoint"] = "monitor.adapters.no_such_adapter"
         catalog = Catalog(data)
         context = make_context()
         report = collect_project(catalog, context, "ubs", "/tmp/isolated",

@@ -9,7 +9,7 @@ class ProfileRegistryTests(unittest.TestCase):
     def test_both_catalog_profiles_have_definitions(self):
         self.assertEqual(
             set(m.profile_ids()),
-            {"ubs-pr-representative-v1", "triton-commit-attempt-v1"},
+            {"ubs-pr-representative-v1", "ubs-actions-first-feedback-v1", "triton-commit-attempt-v1"},
         )
 
     def test_metrics_documentation_has_no_gaps(self):

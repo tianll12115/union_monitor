@@ -180,6 +180,15 @@ class VerifyDeploymentTests(unittest.TestCase):
         self.assertEqual(calls.count(SITE + "/data/triton.json"), 3)
         self.assertEqual(record["triton"]["fingerprint"], fingerprint(self.triton_payload))
 
+    def test_published_index_requires_the_actions_snapshot(self):
+        from triton.verify_deployment import _required_files_from_index
+        index = json.dumps({"actions_snapshot": True, "repositories": [
+            {"name": "ubs-engine", "snapshot": "repos/ubs-engine.json"}
+        ]}).encode("utf-8")
+        files, errors = _required_files_from_index(index, "https://example.test/repositories.json")
+        self.assertEqual(files, {"repositories.json", "ubs-actions.json", "repos/ubs-engine.json"})
+        self.assertEqual(errors, [])
+
     def test_missing_local_manifest_fails_closed(self):
         # REQ-022 AC01: without this build's baseline the tool refuses to verify.
         with patch("sys.argv", ["verify_deployment", SITE,

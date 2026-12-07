@@ -5,7 +5,13 @@ test('one representative per PR gives mean25 P9029',()=>{const a={batches:[batch
 test('ties, exclusions, missing tasks and no valid batch',()=>{const task={kind:'x86',url:'x/1',result:'SUCCESS',association_valid:true,total_ms:100};const bs=[batch(1,10,true,[task]),batch(2,30),batch(3,30),batch(4,100,false)];assert.equal(M.metrics(bs).representative_batch_number,3);assert.equal(M.metrics(bs).x86.total_ms,null);assert.equal(M.metrics([]).e2e_ms,null);});
 test('task values come from same representative and filters preserve batches',()=>{const task=t=>({kind:'x86',url:'x/'+t,result:'SUCCESS',association_valid:true,total_ms:t});const p={number:1,state:'open',batches:[batch(1,10,true,[task(100)]),batch(2,30,true,[task(20)])]};assert.equal(M.aggregate([p]).x86.total.mean,20);assert.equal(M.filterPRs([p],{state:'open'})[0],p);assert.equal(M.filterPRs([p],{state:'merged'}).length,0);assert.equal(M.metrics(p.batches).representative_batch_number,2);});
 test('percentile, empty and CSV formula escaping',()=>{assert.equal(M.stats([0,100,200,300]).p90,270);assert.equal(M.stats([]).mean,null);assert.ok(M.csv([['=1+1','a"b']]).includes("'=1+1"));});
-test('frontend matches every persisted PR representative',()=>{const s=require('../data/snapshot.json');for(const p of s.prs)assert.deepEqual(M.metrics(p.batches),p.metrics);});
+test('frontend matches every persisted PR representative', () => {
+  const live = path.join(__dirname, '../data/snapshot.json');
+  const seeded = path.join(__dirname, 'fixtures/minimal/snapshot.json');
+  const snapshot = JSON.parse(fs.readFileSync(fs.existsSync(live) ? live : seeded, 'utf8'));
+  assert.ok(snapshot.prs.length > 0);
+  for (const pr of snapshot.prs) assert.deepEqual(M.metrics(pr.batches), pr.metrics);
+});
 test('CSV exporter is available to browser and Node callers',()=>{assert.equal(typeof M.saveCsv,'function');});
 test('static Pages export downloads a Blob without posting to the local API',async()=>{
  let fetches=0,clicked=false,blob,urlRevoked;

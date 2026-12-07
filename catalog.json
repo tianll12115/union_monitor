@@ -30,15 +30,15 @@
       "window": {"time_basis": "pr_created_at", "hours": 720},
       "timeout_minutes": 180,
       "repositories": [
-        {"repository_id": "gitcode:openeuler/ubs-engine", "target_branches": ["master","br_UnifiedBus"]},
-        {"repository_id": "gitcode:openeuler/ubs-comm", "target_branches": ["master","br_release_20260930"]},
-        {"repository_id": "gitcode:openeuler/ubs-virt", "target_branches": ["master"]},
-        {"repository_id": "gitcode:openeuler/ubs-io", "target_branches": ["master","develop"]},
-        {"repository_id": "gitcode:openeuler/ubs-mem", "target_branches": ["master","openEuler-24.03-LTS-SP3","openEuler-24.03-LTS-SP4"]},
-        {"repository_id": "gitcode:openeuler/OmniStateStore", "target_branches": ["master","falcon","br_bk26_630"]},
-        {"repository_id": "gitcode:openeuler/ham", "target_branches": ["master"]},
-        {"repository_id": "gitcode:openeuler/ubturbo", "target_branches": ["master","br_UnifiedBus"]},
-        {"repository_id": "gitcode:openeuler/ubs-atomic", "target_branches": ["master","openEuler-24.03-LTS-SP3"]}
+        {"repository_id": "gitcode:openeuler/ubs-engine", "target_branches": ["master", "openEuler*", "br_UnifiedBus"]},
+        {"repository_id": "gitcode:openeuler/ubs-comm", "target_branches": ["*"]},
+        {"repository_id": "gitcode:openeuler/ubs-virt", "target_branches": ["master", "openEuler-24.03-LTS-SP3", "openEuler-24.03-LTS-SP4", "br_UnifiedBus"]},
+        {"repository_id": "gitcode:openeuler/ubs-io", "target_branches": ["master", "openEuler*", "br_UnifiedBus", "develop_memStore", "develop"]},
+        {"repository_id": "gitcode:openeuler/ubs-mem", "target_branches": ["master", "openEuler*", "br_UnifiedBus"]},
+        {"repository_id": "gitcode:openeuler/OmniStateStore", "target_branches": ["*"]},
+        {"repository_id": "gitcode:openeuler/ham", "target_branches": ["*"]},
+        {"repository_id": "gitcode:openeuler/ubturbo", "target_branches": ["master", "openEuler*", "br_UnifiedBus"]},
+        {"repository_id": "gitcode:openeuler/ubs-atomic", "target_branches": ["*"]}
       ]
     },
     {

@@ -1,6 +1,7 @@
 """Calculate PR feedback from verified GitCode Actions runs."""
 
 from collections import defaultdict
+from fnmatch import fnmatchcase
 from urllib.parse import urlencode
 
 
@@ -57,7 +58,7 @@ def elapsed(start, end):
     return None
 
 
-def normalize_run(raw, pr, revisions, cutoff_ms):
+def normalize_run(raw, pr, revisions, cutoff_ms, *, required_jobs=()):
     """Project the Actions detail into evidence fields safe to publish."""
     started = raw.get("start_time")
     ended = raw.get("end_time")
@@ -85,6 +86,7 @@ def normalize_run(raw, pr, revisions, cutoff_ms):
                 "duration_ms": elapsed(job_start, job_end) if observed else None,
             }
             if (job_status == "FAILED" and not job.get("continue_on_error")
+                    and (not required_jobs or job["identifier"] in required_jobs)
                     and not job.get("is_shadow") and elapsed(started, job_end) is not None):
                 failed_at.append(job_end)
     status = "pending"
@@ -97,7 +99,13 @@ def normalize_run(raw, pr, revisions, cutoff_ms):
             "CANCELED": "cancelled", "IGNORED": "skipped", "SKIPPED": "skipped",
         }.get(raw.get("status"), "pending")
         if status == "passed":
-            feedback = ended
+            completed = {job["name"] for job in jobs.values() if job["status"] == "COMPLETED"}
+            if set(required_jobs) <= completed:
+                feedback = ended
+            elif failed_at:
+                status, feedback = "failed", min(failed_at)
+            else:
+                status = "unverified"
         elif status == "failed":
             feedback = min((time for time in failed_at if time <= ended), default=ended)
     return {
@@ -175,7 +183,8 @@ def collect_repository(client, repository, config, start, cutoff):
         for pr in client.pages(pulls, {"state": "all", "created_after": start,
                                       "created_before": cutoff, "sort": "created"}):
             created = ms(pr["created_at"])
-            if start_ms <= created < cutoff_ms and pr["base"]["ref"] in branches:
+            branch = pr["base"]["ref"]
+            if start_ms <= created < cutoff_ms and any(fnmatchcase(branch, pattern) for pattern in branches):
                 if pr["number"] in selected:
                     raise ValueError("PR pagination repeated a repository PR number")
                 selected[pr["number"]] = pr
@@ -220,7 +229,8 @@ def collect_repository(client, repository, config, start, cutoff):
             for field in ("workflow_run_id", "pull_request_id", "head_sha", "file_path", "event"):
                 if raw.get(field) != entry.get(field):
                     raise ValueError(f"Actions list/detail mismatch for {run_id}: {field}")
-            normalized.append(normalize_run(raw, pr, revisions, cutoff_ms))
+            required_jobs = config.get("required_jobs", {}).get(raw["file_path"], ())
+            normalized.append(normalize_run(raw, pr, revisions, cutoff_ms, required_jobs=required_jobs))
 
         # Historical workflow paths represent successive implementations of the same gate.
         feedback = summarize(

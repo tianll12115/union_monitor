@@ -208,7 +208,7 @@ function selectCommunity(event) {
   window.scrollTo({ top: 0, behavior: 'instant' });
 }
 function unavailableProjectTask(route,reason){
- leaveTriton(null);closeDetailContext();view='unsupported';filterUndo=null;$('filters').hidden=true;document.querySelectorAll('main > .export-notice').forEach(n=>n.remove());for(const id of ['ubs-view','ubs-repo-view','triton-view','ubs-actions-view'].filter($))$(id).hidden=true;$('project-task-view').hidden=false;
+ leaveTriton(null);closeDetailContext();view='unsupported';if($('ubs-actions-view'))$('ubs-actions-view').hidden=true;filterUndo=null;$('filters').hidden=true;document.querySelectorAll('main > .export-notice').forEach(n=>n.remove());for(const id of ['ubs-view','ubs-repo-view','triton-view'])$(id).hidden=true;$('project-task-view').hidden=false;
  $('project-task-view').innerHTML=`<h2>${esc(route.project)} · ${esc(route.task)}</h2><p role="status">${esc(reason)}</p><a class="button" href="#projects/ubs/overview">返回总览</a>`;
  markNavActive(route.project||null);
  $('crumb').textContent='监控中心 / '+route.project+' / '+route.task;document.title=route.project+' · '+route.task+' · 未提供';$('pageSubtitle').textContent=reason;
@@ -294,7 +294,7 @@ function applyRoute(route){
   /* TA-007: 重入同一 Triton 路由（如 Triton 数据与 UBS 索引先后到达各触发一次 navigate）
      不得关闭刚由深链接打开的详情；真正离开 triton 或切换 repo 时才关闭。 */
   if(!(prevView==='triton'&&domain==='triton')&&(detailPR||$('detail').open)&&(domain!=='ubs'||!repo||currentRepository!==detailRepo))closeDetailContext();if(!Router.keepPRPage(prevRepo,view,currentRepository))page=1;
- for(const id of ['ubs-view','ubs-repo-view','triton-view','ubs-actions-view'].filter($))$(id).hidden=id!==(ubs?(repo?'ubs-repo-view':'ubs-view'):domain+'-view');
+ for(const id of ['ubs-view','ubs-repo-view','triton-view'])$(id).hidden=id!==(ubs?(repo?'ubs-repo-view':'ubs-view'):domain+'-view');
  document.querySelectorAll('.side-nav [data-nav]').forEach(a=>a.classList.toggle('active',false));markNavActive(domain==='triton'?'triton':'ubs');
  if(repo){$('repoMain').hidden=false;}
  $('repositoryControls').hidden=!repo;$('filters').hidden=!ubs||(cross?!repositoryIndex:!snapshot);

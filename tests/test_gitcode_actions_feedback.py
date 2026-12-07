@@ -96,7 +96,7 @@ class CollectionTests(unittest.TestCase):
         snapshot = collect_repository(
             Client(), "openeuler/ubs-engine",
             {"effective_at": "2026-11-27T00:00:00Z",
-             "target_branches": ["br_UnifiedBus"], "workflow_paths": ["gate"]},
+             "target_branches": ["br_*"], "workflow_paths": ["gate"]},
             "2026-11-01T00:00:00Z", "2026-12-03T00:00:00Z",
         )
         self.assertEqual(snapshot["meta"]["expected_prs"], 1)
@@ -316,3 +316,18 @@ class CollectionTests(unittest.TestCase):
         ]
         parsed = revision_evidence(pr, logs, {historic, ambiguous_a, ambiguous_b}, 1796084000000)
         self.assertEqual({entry['sha'] for entry in parsed}, {historic, virtual})
+
+    def test_workflow_complete_without_all_required_checks_has_no_pass(self):
+        from monitor.adapters.gitcode_actions import normalize_run
+        sha = "c" * 40
+        entry = {"workflow_run_id": "run", "pull_request_id": "42", "head_sha": sha,
+                 "file_path": "gate", "event": "MR", "status": "COMPLETED",
+                 "start_time": 1000, "end_time": 2000, "stages": [{"jobs": [
+                     {"id": "check", "identifier": "check", "status": "COMPLETED",
+                      "start_time": 1100, "end_time": 1500},
+                 ]}]}
+        pr = {"number": 42, "head": {"sha": sha}}
+        incomplete = normalize_run(entry, pr, [], 2500, required_jobs=["check", "validation"])
+        self.assertEqual(incomplete["status"], "unverified")
+        self.assertIsNone(incomplete["feedback_ms"])
+        self.assertEqual(normalize_run(entry, pr, [], 2500, required_jobs=["check"])["status"], "passed")

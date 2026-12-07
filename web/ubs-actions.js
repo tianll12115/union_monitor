@@ -48,7 +48,7 @@
     const stats = summarize(prs);
     const percentage = n => n == null ? '—' : (n * 100).toFixed(1) + '%';
     const labels = {passed: '通过', failed: '失败', pending: '未结束', cancelled: '取消',
-      skipped: '跳过', unassociated: '版本未核实'};
+      skipped: '跳过', unassociated: '版本未核实', unverified: '必需检查未核实'};
     const options = [''].concat(repositories).map(repo =>
       '<option value="' + esc(repo) + '"' + (repo === selected ? ' selected' : '') + '>' +
       esc(repo || '全部仓库') + '</option>').join('');
@@ -56,7 +56,7 @@
     for (const pr of prs) {
       for (const run of pr.runs) statuses.set(run.status, (statuses.get(run.status) || 0) + 1);
     }
-    const statusLine = ['passed', 'failed', 'pending', 'cancelled', 'skipped', 'unassociated']
+    const statusLine = ['passed', 'failed', 'pending', 'cancelled', 'skipped', 'unassociated', 'unverified']
       .map(status => labels[status] + ' ' + (statuses.get(status) || 0)).join(' · ');
     const cards = [
       ['首次门禁反馈 P90', minute(stats.feedback.p90) + ' 分钟'],

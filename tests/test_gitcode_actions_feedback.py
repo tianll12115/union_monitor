@@ -331,3 +331,22 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(incomplete["status"], "unverified")
         self.assertIsNone(incomplete["feedback_ms"])
         self.assertEqual(normalize_run(entry, pr, [], 2500, required_jobs=["check"])["status"], "passed")
+
+    def test_note_run_can_report_base_sha_instead_of_its_pr_version(self):
+        from monitor.adapters.gitcode_actions import normalize_run
+        base_sha, merge_sha = "b" * 40, "e" * 40
+        raw = {"workflow_run_id": "note", "file_path": "gate", "event": "Note",
+               "pull_request_id": "42", "head_sha": base_sha, "status": "COMPLETED",
+               "start_time": 10000, "end_time": 20000, "stages": [{"jobs": [
+                   {"id": "comment", "identifier": "associate_pr_comment", "status": "COMPLETED",
+                    "start_time": 11000, "end_time": 12000},
+               ]}]}
+        pr = {"number": 42, "head": {"sha": "a" * 40}, "base": {"sha": base_sha}}
+        evidence = [{"sha": merge_sha, "time_ms": 8000, "source": "virtual_merge"}]
+        result = normalize_run(raw, pr, evidence, 21000)
+        self.assertEqual(result["sha"], merge_sha)
+        self.assertEqual(result["reported_sha"], base_sha)
+        self.assertEqual(result["status"], "passed")
+        self.assertTrue(summarize(1000, [result], ["gate"])["rerun"])
+        self.assertEqual(normalize_run(raw, pr, evidence * 2, 21000)["status"], "unassociated")
+        self.assertEqual(normalize_run(raw, pr, [], 21000)["status"], "unassociated")

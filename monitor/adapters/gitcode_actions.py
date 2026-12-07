@@ -47,7 +47,9 @@ def summarize(created_ms, runs, required_workflows):
         "feedback_status": status,
         "feedback_run_id": run_id,
         "pass_ms": passed_at - created_ms if passed_at is not None else None,
-        "rerun": any(count > 1 for count in attempts.values()),
+        "rerun": any(count > 1 for count in attempts.values()) or any(
+            run["workflow"] in required and run["sha"] and run.get("event") == "Note" for run in runs
+        ),
     }
 
 
@@ -63,7 +65,8 @@ def normalize_run(raw, pr, revisions, cutoff_ms, *, required_jobs=()):
     started = raw.get("start_time")
     ended = raw.get("end_time")
     sha = raw.get("head_sha")
-    association = str(raw.get("pull_request_id")) == str(pr["number"]) and bool(sha)
+    same_pr = str(raw.get("pull_request_id")) == str(pr["number"])
+    association = same_pr and bool(sha)
     if association and sha != (pr.get("head") or {}).get("sha"):
         association = any(revision["sha"] == sha and started
                           and revision["time_ms"] <= started for revision in revisions)
@@ -89,9 +92,21 @@ def normalize_run(raw, pr, revisions, cutoff_ms, *, required_jobs=()):
                     and (not required_jobs or job["identifier"] in required_jobs)
                     and not job.get("is_shadow") and elapsed(started, job_end) is not None):
                 failed_at.append(job_end)
+    revision_sha = sha if association else None
+    # A comment-triggered run can report the workflow base SHA. The bound PR,
+    # completed comment-association job and a unique virtual merge near the
+    # run start corroborate the revision actually checked out by the workflow.
+    if (revision_sha is None and same_pr and sha and raw["event"] == "Note"
+            and sha == (pr.get("base") or {}).get("sha")
+            and any(job["name"] == "associate_pr_comment" and job["status"] == "COMPLETED"
+                    for job in jobs.values())):
+        merges = [item for item in revisions if item.get("source") == "virtual_merge"
+                  and type(started) is int and 0 <= started - item["time_ms"] <= 10000]
+        if len(merges) == 1:
+            revision_sha = merges[0]["sha"]
     status = "pending"
     feedback = None
-    if not association:
+    if revision_sha is None:
         status = "unassociated"
     elif elapsed(started, ended) is not None and ended <= cutoff_ms:
         status = {
@@ -109,7 +124,7 @@ def normalize_run(raw, pr, revisions, cutoff_ms, *, required_jobs=()):
         elif status == "failed":
             feedback = min((time for time in failed_at if time <= ended), default=ended)
     return {
-        "id": raw["workflow_run_id"], "sha": sha if association else None,
+        "id": raw["workflow_run_id"], "sha": revision_sha,
         "reported_sha": sha, "workflow": raw["file_path"], "event": raw["event"],
         "attempt": raw.get("attempt"), "status": status, "feedback_ms": feedback,
         "start_ms": started, "end_ms": ended if type(ended) is int and ended <= cutoff_ms else None,
@@ -163,7 +178,9 @@ def revision_evidence(pr, logs, candidates, cutoff_ms):
     for log in logs:
         match = virtual_merge.fullmatch(log.get("content") or "")
         if log.get("action") == "commit" and match and int(match[1]) == pr["number"]:
-            revisions.append({"sha": match[2].lower(), "time_ms": ms(log["created_at"])})
+            revisions.append({
+                "sha": match[2].lower(), "time_ms": ms(log["created_at"]), "source": "virtual_merge",
+            })
     return revisions
 
 

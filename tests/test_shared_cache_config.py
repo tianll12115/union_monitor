@@ -11,6 +11,7 @@ SHARED_PATHS = [
     'web/data/repos',
     'web/data/snapshot.json',
     'web/data/ubs-manifest.json',
+    'web/data/ubs-actions.json',
     'data/repositories.json',
     'data/repos',
     'data/snapshot.json',
@@ -95,7 +96,7 @@ class SharedSnapshotCacheConfigTests(unittest.TestCase):
             self.assertLess(text.index('validate_bundle.py ' + flag),
                             text.index('uses: actions/upload-pages-artifact@v3'))
         # The daily audit still runs before the bundle check.
-        self.assertLess(PAGES.index('python -X utf8 validate.py'),
+        self.assertLess(PAGES.index('python -X utf8 -m monitor.publish_ubs_actions'),
                         PAGES.index('validate_bundle.py --write-manifest'))
 
     def test_cache_uses_the_same_action_versions_in_both_flows(self):

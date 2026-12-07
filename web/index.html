@@ -18,6 +18,7 @@
 <script src="triton-core.js" defer></script>
 <script src="triton-view.js" defer></script>
 <script src="records.js" defer></script>
+<script src="ubs-actions.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>
@@ -44,7 +45,7 @@
 <div class="app-shell">
 <aside class="side-nav"><a class="brand" href="#projects/ubs/overview" title="监控中心 UBSCore × Triton-Ascend"><span class="brand-icon">M<svg class="icon"><use href="#i-arrow-up-right"/></svg></span><span>监控中心<small>UBSCore × Triton</small></span></a>
 <nav id="sideNav" aria-label="主导航"><div class="nav-group">社区</div><div id="sideTasks" class="nav-tasks"></div></nav>
-<div class="side-bottom"><span class="local-dot"></span> 每日数据快照<small>GitCode × Jenkins × GitHub Actions<br>每日自动采集更新</small><a id="repositoryLink" href="https://gitcode.com/openeuler/ubs-engine" target="_blank" rel="noreferrer"><span id="repositoryLinkText">查看代码仓</span> <svg class="icon icon-sm"><use href="#i-external-link"/></svg></a></div></aside>
+<div class="side-bottom"><span class="local-dot"></span> 每日数据快照<small>GitCode Actions × GitHub Actions<br>每日自动采集更新</small><a id="repositoryLink" href="https://gitcode.com/openeuler/ubs-engine" target="_blank" rel="noreferrer"><span id="repositoryLinkText">查看代码仓</span> <svg class="icon icon-sm"><use href="#i-external-link"/></svg></a></div></aside>
 <div style="flex:1;min-width:0"><header class="topbar"><span id="crumb">监控中心 <b>/</b> openEuler UBS <b>/</b> 九仓效率总览</span><div><span id="freshness">数据读取中…</span><span class="branch" id="branchBadge"><svg class="icon icon-sm"><use href="#i-git-branch"/></svg> <span id="branchName">master</span></span><button id="reload" class="text-button" title="重新加载快照"><svg class="icon icon-sm"><use href="#i-rotate-cw"/></svg>重新加载快照</button><span id="refreshStatus" class="refresh-status" role="status"></span></div></header>
 <main>
 <section id="project-task-view" class="view panel unavailable-task" hidden aria-label="项目任务状态"></section>
@@ -54,6 +55,7 @@
 <section id="filters" class="filters" hidden aria-label="数据筛选"><label class="search" hidden><svg class="icon"><use href="#i-search"/></svg> <input id="query" type="search" placeholder="搜索 PR 编号、标题、作者或 SHA" aria-label="搜索 PR"></label><label>PR 状态<select id="state"><option value="">全部状态</option><option value="open">开启中</option><option value="merged">已合入</option><option value="closed">已关闭未合入</option></select></label><button id="reset" class="text-button" hidden>清除筛选</button></section>
 <div id="activeConditions" class="active-conditions" hidden></div>
 <div id="loading" class="empty" hidden>正在读取每日数据快照…</div>
+<section id="ubs-actions-view" class="view" hidden></section>
 <section id="ubs-view" class="view">
   <section class="health-summary"><div id="repositoryKpis" class="kpi-grid"></div><div id="repositoryCoverage" class="coverage scope-line"></div></section>
   <article class="panel"><div class="panel-head"><div><h2>九仓工程对比</h2><p>默认按 E2E P90 从高到低；未知值恒列末位，可切换排序。</p></div><div class="table-actions"><select id="repositorySort" aria-label="仓库排序"><option value="p90">E2E P90 降序</option><option value="name">仓库名称</option><option value="prs">PR 数量降序</option></select><button id="exportRepositories" class="button"><svg class="icon icon-sm"><use href="#i-download"/></svg>导出仓库 CSV</button></div></div><div class="table-scroll"><table class="repository-table"><thead><tr><th>代码仓</th><th>观测 PR / 执行<small>观测规模</small></th><th>代表 E2E<small>P90 / P50 · 有效 n</small></th><th>状态数量<small>成功 / 失败 / 执行中 / 取消</small></th><th>数据覆盖状态</th></tr></thead><tbody id="repositoryRows"></tbody></table></div></article>

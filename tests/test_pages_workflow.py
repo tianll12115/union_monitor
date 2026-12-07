@@ -24,10 +24,9 @@ class PagesWorkflowTests(unittest.TestCase):
 
     def test_collection_validation_and_pages_upload_are_ordered(self):
         commands = [
-            "python -X utf8 collect.py --all --days 30",
+            "python -X utf8 -m monitor.publish_ubs_actions",
             "python -m unittest discover -s tests -v",
             "node --test tests/*.test.cjs",
-            "python -X utf8 validate.py",
             "python -X utf8 validate_bundle.py --write-manifest",
             "uses: actions/upload-pages-artifact@v3",
         ]
@@ -41,6 +40,7 @@ class PagesWorkflowTests(unittest.TestCase):
             "web/data/repos",
             "web/data/snapshot.json",
             "web/data/ubs-manifest.json",
+            "web/data/ubs-actions.json",
             "data/repositories.json",
             "data/repos",
             "data/snapshot.json",

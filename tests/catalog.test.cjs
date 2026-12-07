@@ -40,7 +40,7 @@ test('repositoryTail splits without lowercasing', () => {
 });
 
 test('target branches are exposed per repository', () => {
-  assert.deepEqual(Catalog.repositoryBranches(catalog, 'ubs', 'gitcode:openeuler/ubs-engine'), ['master']);
+  assert.deepEqual(Catalog.repositoryBranches(catalog, 'ubs', 'gitcode:openeuler/ubs-engine'), ['master', 'br_UnifiedBus']);
   assert.deepEqual(Catalog.repositoryBranches(catalog, 'triton', 'github:triton-lang/triton-ascend'), ['main', 'main-dev']);
 });
 

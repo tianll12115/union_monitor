@@ -48,11 +48,11 @@ class GitcodeAdapterTests(unittest.TestCase):
 
     def test_resolve_now_returns_the_real_adapter(self):
         fn = resolve(CATALOG, CATALOG.project("ubs"))
-        self.assertEqual(fn.__module__, "monitor.adapters.gitcode_jenkins")
+        self.assertEqual(fn.__module__, "monitor.adapters.gitcode_actions")
         self.assertTrue(callable(fn))
 
     def test_collect_aggregates_all_repositories(self):
-        project = CATALOG.project("ubs")
+        project = {**CATALOG.project("ubs"), "collector": "gitcode-jenkins-v1"}
         context = make_context()
         with tempfile.TemporaryDirectory() as work:
             report = gitcode_jenkins.collect(
@@ -70,7 +70,7 @@ class GitcodeAdapterTests(unittest.TestCase):
             self.assertEqual(snapshot["project_id"], "ubs")
 
     def test_partial_failure_keeps_the_round_honest(self):
-        project = CATALOG.project("ubs")
+        project = {**CATALOG.project("ubs"), "collector": "gitcode-jenkins-v1"}
         context = make_context()
         with tempfile.TemporaryDirectory() as work:
             report = gitcode_jenkins.collect(
@@ -87,7 +87,7 @@ class GitcodeAdapterTests(unittest.TestCase):
             self.assertEqual(len(snapshot["repositories"]), 8)
 
     def test_no_repositories_collected_is_failed_not_fake_zero(self):
-        project = CATALOG.project("ubs")
+        project = {**CATALOG.project("ubs"), "collector": "gitcode-jenkins-v1"}
         context = make_context()
 
         def always_fail(repository, project, ctx):

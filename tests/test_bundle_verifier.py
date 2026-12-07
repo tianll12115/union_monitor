@@ -62,6 +62,26 @@ class BundleVerifierTests(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix='ubs-bundle-'))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
 
+    def test_actions_pointer_requires_and_binds_actions_snapshot(self):
+        write_bundle(self.tmp, mirrors=False)
+        web = self.tmp / 'web' / 'data'
+        index_path = web / 'repositories.json'
+        index = json.loads(index_path.read_text('utf-8'))
+        index['actions_snapshot'] = True
+        index_path.write_text(json.dumps(index), 'utf-8')
+        code, output = run_verifier(self.tmp, '--write-manifest')
+        self.assertNotEqual(code, 0, output)
+        self.assertIn('ubs-actions.json', output)
+        paths = ['gitcode:' + row['repository'] for row in index['repositories']]
+        (web / 'ubs-actions.json').write_text(json.dumps({
+            'project_id': 'ubs', 'collector': 'gitcode-actions-v1', 'errors': [],
+            'repositories': dict.fromkeys(paths, {'prs': [], 'meta': {}}),
+        }), 'utf-8')
+        code, output = run_verifier(self.tmp, '--write-manifest')
+        self.assertEqual(code, 0, output)
+        manifest = json.loads((web / 'ubs-manifest.json').read_text('utf-8'))
+        self.assertIn('ubs-actions.json', manifest['files'])
+
     def test_consistent_bundle_passes_with_fingerprint(self):
         write_bundle(self.tmp)
         code, out = run_verifier(self.tmp)

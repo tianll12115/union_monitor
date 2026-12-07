@@ -71,6 +71,8 @@ def _required_files_from_index(index_bytes, url):
         return set(), [f"repositories.json at {url} has no repositories list "
                        "to derive the required files from"]
     required = {"repositories.json"}
+    if index.get("actions_snapshot") is True:
+        required.add("ubs-actions.json")
     for entry in repositories:
         snapshot = entry.get("snapshot") if isinstance(entry, dict) else None
         if snapshot:

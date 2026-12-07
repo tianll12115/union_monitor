@@ -97,6 +97,7 @@ jobs:
           path: .shadow
       - name: Collect project ${{ matrix.project_id }}
         env:
+          GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
           GH_TOKEN: ${{ secrets.GH_TOKEN || github.token }}
         run: |
           mkdir -p .shadow/work/${{ matrix.project_id }}

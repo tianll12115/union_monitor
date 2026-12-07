@@ -1,0 +1,318 @@
+import unittest
+
+from monitor.adapters.gitcode_actions import summarize
+
+
+class FeedbackTests(unittest.TestCase):
+    def test_first_failure_survives_successful_retry(self):
+        runs = [
+            dict(id="first", sha="a", workflow="gate", status="failed", feedback_ms=400),
+            dict(id="retry", sha="a", workflow="gate", status="passed", feedback_ms=900),
+        ]
+        self.assertEqual(summarize(100, runs, ["gate"]), {
+            "feedback_ms": 300, "feedback_status": "failed", "feedback_run_id": "first",
+            "pass_ms": 800, "rerun": True,
+        })
+
+    def test_different_versions_cannot_collectively_pass(self):
+        runs = [
+            dict(id="one", sha="a", workflow="lint", status="passed", feedback_ms=300),
+            dict(id="two", sha="b", workflow="build", status="passed", feedback_ms=400),
+        ]
+        self.assertIsNone(summarize(100, runs, ["lint", "build"])["feedback_ms"])
+        runs.append(dict(id="three", sha="b", workflow="lint", status="passed", feedback_ms=500))
+        self.assertEqual(summarize(100, runs, ["lint", "build"])["pass_ms"], 400)
+
+    def test_cancelled_attempt_and_results_before_submission_are_excluded(self):
+        runs = [
+            dict(id="one", sha="a", workflow="gate", status="cancelled", feedback_ms=300),
+            dict(id="two", sha="a", workflow="gate", status="passed", feedback_ms=50),
+        ]
+        self.assertIsNone(summarize(100, runs, ["gate"])["feedback_status"])
+
+
+class RunTests(unittest.TestCase):
+    def test_verified_failure_uses_earliest_failed_job_and_preserves_missing_queue(self):
+        from monitor.adapters.gitcode_actions import normalize_run
+        raw = {
+            "workflow_run_id": "run", "file_path": "gate", "event": "MR",
+            "pull_request_id": "42", "head_sha": "a" * 40, "status": "FAILED",
+            "start_time": 1000, "end_time": 1900, "attempt": 2,
+            "stages": [{"jobs": [
+                {"id": "build", "identifier": "build", "status": "FAILED",
+                 "apply_time": 1100, "start_time": 1200, "end_time": 1500},
+                {"id": "test", "identifier": "test", "status": "IGNORED",
+                 "apply_time": None, "start_time": None, "end_time": 1600},
+            ]}],
+        }
+        run = normalize_run(raw, {"number": 42, "head": {"sha": "a" * 40}}, [], 2000)
+        self.assertEqual((run["status"], run["feedback_ms"], run["attempt"]), ("failed", 1500, 2))
+        self.assertEqual(run["jobs"][0]["queue_ms"], 100)
+        self.assertIsNone(run["jobs"][1]["queue_ms"])
+
+    def test_unlinked_revision_and_after_cutoff_do_not_become_feedback(self):
+        from monitor.adapters.gitcode_actions import normalize_run
+        raw = {"workflow_run_id": "run", "file_path": "gate", "event": "Note",
+               "pull_request_id": "42", "head_sha": "b" * 40, "status": "COMPLETED",
+               "start_time": 1000, "end_time": 2000}
+        pr = {"number": 42, "head": {"sha": "a" * 40}}
+        self.assertEqual(normalize_run(raw, pr, [], 1500)["status"], "unassociated")
+        run = normalize_run(raw, pr, [{"sha": "b" * 40, "time_ms": 900}], 1500)
+        self.assertEqual(run["status"], "pending")
+        self.assertIsNone(run["feedback_ms"])
+
+class CollectionTests(unittest.TestCase):
+    def test_paginated_actions_detects_a_missing_page(self):
+        from monitor.adapters.gitcode_actions import action_pages
+        class Client:
+            def get(self, url, mutable):
+                return {"total_count": 2, "workflow_runs": [
+                    {"workflow_run_id": "repeated"}
+                ]}
+
+        with self.assertRaisesRegex(ValueError, "pagination"):
+            list(action_pages(Client(), "https://example.test/runs"))
+
+    def test_paginated_actions_accepts_an_empty_repository(self):
+        from monitor.adapters.gitcode_actions import action_pages
+        class Client:
+            def get(self, url, mutable):
+                return {"total_count": 0, "workflow_runs": []}
+
+        self.assertEqual(list(action_pages(Client(), "https://example.test/runs")), [])
+
+    def test_repository_scope_includes_pr_without_a_run(self):
+        from monitor.adapters.gitcode_actions import collect_repository
+        pr = {"number": 7, "created_at": "2026-12-01T00:00:00Z",
+              "base": {"ref": "br_UnifiedBus"}, "title": "Change", "state": "open"}
+
+        class Client:
+            def pages(self, path, params=None):
+                return [pr]
+
+            def get(self, url, mutable):
+                return {"total_count": 0, "workflow_runs": []}
+
+        snapshot = collect_repository(
+            Client(), "openeuler/ubs-engine",
+            {"effective_at": "2026-11-27T00:00:00Z",
+             "target_branches": ["br_UnifiedBus"], "workflow_paths": ["gate"]},
+            "2026-11-01T00:00:00Z", "2026-12-03T00:00:00Z",
+        )
+        self.assertEqual(snapshot["meta"]["expected_prs"], 1)
+        self.assertEqual(snapshot["prs"][0]["base_branch"], "br_UnifiedBus")
+        self.assertIsNone(snapshot["prs"][0]["feedback"]["feedback_ms"])
+
+    def test_mr_and_note_are_joined_but_push_is_excluded(self):
+        from monitor.adapters.gitcode_actions import collect_repository
+        sha = "a" * 40
+        created = 1796083200000
+        pr = {"number": 7, "created_at": "2026-12-01T00:00:00Z",
+              "base": {"ref": "master"}, "head": {"sha": sha},
+              "title": "Change", "state": "open"}
+        common = {"pull_request_id": "7", "head_sha": sha, "file_path": "gate",
+                  "start_time": created + 1000, "end_time": created + 300000}
+        failure = dict(common, workflow_run_id="mr", event="MR", status="FAILED")
+        retry = dict(common, workflow_run_id="note", event="Note", status="COMPLETED",
+                     end_time=created + 1800000)
+        push = dict(common, workflow_run_id="push", event="Push", status="COMPLETED",
+                    end_time=created + 5000)
+
+        class Client:
+            def pages(self, path, params=None):
+                return [] if path.endswith("operate_logs") else [pr, dict(pr, number=8)]
+
+            def get(self, url, mutable):
+                if "/pulls/" in url:
+                    return pr
+                if "?" in url:
+                    return {"total_count": 3, "workflow_runs": [failure, retry, push]}
+                return {"mr": failure, "note": retry}[url.rsplit("/", 1)[1]]
+
+        snapshot = collect_repository(
+            Client(), "openeuler/ubs-engine",
+            {"effective_at": "2026-11-27T00:00:00Z",
+             "target_branches": ["master"], "workflow_paths": ["gate"]},
+            "2026-11-01T00:00:00Z", "2026-12-03T00:00:00Z",
+        )
+        first, without_run = snapshot["prs"]
+        self.assertEqual(first["feedback"], {
+            "feedback_ms": 300000, "feedback_status": "failed", "feedback_run_id": "mr",
+            "pass_ms": 1800000, "rerun": True,
+        })
+        self.assertEqual([run["event"] for run in first["runs"]], ["MR", "Note"])
+        self.assertEqual(without_run["runs"], [])
+
+    def test_all_catalog_ubs_repositories_have_candidate_gate_config(self):
+        import json
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1]
+        catalog = json.loads((root / "catalog.json").read_text(encoding="utf-8"))
+        config = json.loads((root / "ubs_actions_gates.json").read_text(encoding="utf-8"))
+        ubs = next(project for project in catalog["projects"] if project["project_id"] == "ubs")
+        self.assertEqual(set(config), {repo["repository_id"].split(":", 1)[1]
+                                       for repo in ubs["repositories"]})
+        engine = next(repo for repo in ubs["repositories"]
+                      if repo["repository_id"] == "gitcode:openeuler/ubs-engine")
+        self.assertIn("br_UnifiedBus", engine["target_branches"])
+        self.assertEqual(len(config["openeuler/ham"]["workflow_paths"]), 2)
+
+    def test_partial_job_rerun_is_counted_even_when_only_latest_attempt_is_visible(self):
+        result = summarize(100, [
+            dict(id="one", sha="a", workflow="gate", status="passed",
+                 feedback_ms=200, attempt=2),
+        ], ["gate"])
+        self.assertTrue(result["rerun"])
+
+    def test_summary_distinguishes_unobserved_and_terminal_prs(self):
+        from monitor.adapters.gitcode_actions import community_stats
+        data = [
+            {"feedback": {"feedback_ms": 100, "feedback_status": "failed", "pass_ms": 500, "rerun": True}},
+            {"feedback": {"feedback_ms": 300, "feedback_status": "passed", "pass_ms": 300, "rerun": False}},
+            {"feedback": {"feedback_ms": None, "feedback_status": None, "pass_ms": None, "rerun": False}},
+        ]
+        summary = community_stats(data)
+        self.assertEqual(summary["feedback"], {"count": 2, "p50_ms": 200, "p90_ms": 280})
+        self.assertEqual(summary["first_pass"]["p50_ms"], 400)
+        self.assertEqual(summary["without_feedback"], 1)
+        self.assertEqual(summary["first_feedback_pass_rate"], 0.5)
+        self.assertEqual(summary["coverage"], 2 / 3)
+        self.assertIsNone(community_stats([])["coverage"])
+
+    def test_project_adapter_writes_artifact_and_rejects_incomplete_repository(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from monitor.adapters.gitcode_actions import collect
+        from monitor.context import RunContext
+
+        context = RunContext(run_id="test", code_sha="abc", cutoff_at="2026-12-03T00:00:00Z")
+        project = {
+            "project_id": "ubs", "collector": "gitcode-actions-v1",
+            "window": {"time_basis": "pr_created_at", "hours": 720},
+            "repositories": [{"repository_id": "gitcode:openeuler/ubs-engine"}],
+        }
+
+        def runner(repository, project, context):
+            return {"meta": {
+                "repository": "openeuler/ubs-engine",
+                "profile": "ubs-actions-first-feedback-v1",
+                "expected_prs": 0, "collected_prs": 0,
+                "start_ms": 1793664000000, "end_ms": 1796256000000,
+                "collected_at": "2026-12-03T00:01:00Z",
+            }, "prs": []}
+
+        with TemporaryDirectory() as work:
+            result = collect(project, context, work, runner=runner)
+            self.assertEqual(result["validation_status"], "passed")
+            snapshot = json.loads((Path(work) / "ubs" / "snapshot.json").read_text("utf-8"))
+            self.assertEqual(snapshot["repositories"]["gitcode:openeuler/ubs-engine"]["prs"], [])
+
+            def incomplete(*args):
+                snapshot = runner(*args)
+                snapshot["meta"]["expected_prs"] = 1
+                return snapshot
+
+            result = collect(project, context, work, runner=incomplete)
+            self.assertEqual(result["collection_status"], "failed")
+
+    def test_latest_mutated_attempt_does_not_prove_first_feedback(self):
+        result = summarize(100, [
+            dict(id="one", sha="a", workflow="gate", status="passed",
+                 feedback_ms=200, attempt=2),
+        ], ["gate"])
+        self.assertIsNone(result["feedback_ms"])
+        self.assertEqual(result["pass_ms"], 100)
+
+    def test_daily_cutoff_and_failed_refresh_preserve_previous_snapshot(self):
+        from datetime import datetime, timezone
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from monitor.publish_ubs_actions import refresh, scheduled_cutoff
+
+        self.assertEqual(scheduled_cutoff(datetime(2026, 12, 7, 23, 29, tzinfo=timezone.utc)),
+                         "2026-12-06T23:30:00Z")
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "web" / "data" / "ubs-actions.json"
+            path.parent.mkdir(parents=True)
+            path.write_text("previous", encoding="utf-8")
+            project = {"project_id": "ubs", "repositories": []}
+
+            def failure(*args):
+                return {"collection_status": "failed", "error": "incomplete"}
+
+            with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                refresh(root, project, "2026-12-06T23:30:00Z", failure)
+
+            self.assertEqual(path.read_text(encoding="utf-8"), "previous")
+
+    def test_actions_bearer_is_sent_only_to_gitcode_api(self):
+        from unittest.mock import patch
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from collect import Client
+
+        with TemporaryDirectory() as temp, patch('collect.urllib.request.urlopen') as request:
+            response = request.return_value.__enter__.return_value
+            response.read.return_value = b'{}'
+            response.headers = {'Content-Type': 'application/json'}
+            client = Client(Path(temp), gitcode_token='test-token')
+            client.get('https://api.gitcode.com/api/v8/repos/openeuler/test/actions/runs')
+            self.assertEqual(request.call_args.args[0].get_header('Authorization'), 'Bearer test-token')
+            client.get('https://ci.openeuler.openatom.cn/job/test/api/json')
+            self.assertIsNone(request.call_args.args[0].get_header('Authorization'))
+
+    def test_successful_refresh_preserves_historical_index_and_publishes_pointer(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from monitor.publish_ubs_actions import refresh
+
+        project = {"project_id": "ubs", "repositories": [
+            {"repository_id": "gitcode:openeuler/ubs-engine"},
+        ]}
+        def success(config, context, work):
+            self.assertEqual(config["collector"], "gitcode-actions-v1")
+            output = Path(work) / "ubs" / "snapshot.json"
+            output.parent.mkdir()
+            output.write_text('{"collector": "gitcode-actions-v1"}', encoding="utf-8")
+            return {"collection_status": "success", "validation_status": "passed"}
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            cutoff = "2026-12-06T23:30:00Z"
+            refresh(root, project, cutoff, success)
+            web = root / "web" / "data"
+            index = web / "repositories.json"
+            mirror = root / "data" / "repositories.json"
+            mirror.parent.mkdir()
+            mirror.write_text('{}', encoding="utf-8")
+            payload = json.loads(index.read_text("utf-8"))
+            payload["repositories"][0]["snapshot"] = "repos/ubs-engine.json"
+            index.write_text(json.dumps(payload), encoding="utf-8")
+            refresh(root, project, cutoff, success)
+            self.assertEqual(index.read_bytes(), mirror.read_bytes())
+            payload = json.loads(index.read_text("utf-8"))
+            self.assertTrue(payload["actions_snapshot"])
+            self.assertEqual(payload["repositories"][0]["snapshot"], "repos/ubs-engine.json")
+            self.assertTrue((web / "ubs-actions.json").is_file())
+
+    def test_revision_evidence_matches_historic_push_and_pr_virtual_merge(self):
+        from monitor.adapters.gitcode_actions import revision_evidence
+        historic = '1234567' + 'a' * 33
+        ambiguous_a = 'abcdef1' + 'a' * 33
+        ambiguous_b = 'abcdef1' + 'b' * 33
+        virtual = 'f' * 40
+        date = '2026-12-01T00:10:00Z'
+        pr = {"number": 7, "created_at": "2026-12-01T00:00:00Z"}
+        logs = [
+            dict(id=1, action='commit', created_at=date, content='added 1 commit<ul><li>1234567 - push</li></ul>'),
+            dict(id=2, action='commit', created_at=date, content='added 1 commit<ul><li>abcdef1 - push</li></ul>'),
+            dict(id=3, action='commit', created_at=date, content=
+                 f'update merge request[project id: 4, iid: 7, commit_id: {virtual}] virtual merging success'),
+            dict(id=4, action='commit', created_at=date, content=
+                 f'update merge request[project id: 4, iid: 8, commit_id: {"e" * 40}] virtual merging success'),
+        ]
+        parsed = revision_evidence(pr, logs, {historic, ambiguous_a, ambiguous_b}, 1796084000000)
+        self.assertEqual({entry['sha'] for entry in parsed}, {historic, virtual})

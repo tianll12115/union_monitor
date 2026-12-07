@@ -39,6 +39,25 @@ def _metric(**kwargs):
 
 
 PROFILES = {
+    "ubs-actions-first-feedback-v1": {
+        "display_name": "openEuler UBS · GitCode Actions 首次门禁反馈",
+        "metrics": [
+            _metric(
+                name="首次门禁反馈",
+                profile_version="ubs-actions-first-feedback-v1",
+                sample_object="Actions 生效范围内每个 PR 的首个已核实门禁结论",
+                time_basis="pr_created_at",
+                start_end_rule="PR 创建至必需检查首次失败或门禁通过",
+                terminal_and_observed_rule="成功与失败形成反馈，取消、跳过、未结束和未核实运行单列",
+                eligibility="仓库、目标分支、工作流和 PR 版本归属均需核实",
+                unit="分钟",
+                quantile_algorithm="PERCENTILE.INC 线性插值 P50 / P90",
+                missing_strategy="缺失保留在覆盖率分母，耗时留空",
+                aggregation="跨仓汇聚所有 PR 样本",
+                evidence="GitCode v5 PR 及操作日志、v8 Actions 运行和 Job",
+            ),
+        ],
+    },
     "ubs-pr-representative-v1": {
         "display_name": "openEuler UBS · PR 代表批次",
         "metrics": [

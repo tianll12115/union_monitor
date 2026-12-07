@@ -75,9 +75,10 @@ class CollectionStatusGateTests(unittest.TestCase):
 
     def test_daily_workflow_checks_collection_status_before_further_collection(self):
         workflow=(ROOT/'.github/workflows/pages.yml').read_text('utf-8')
-        self.assertIn('python -X utf8 scripts/verify_collection_status.py',workflow)
-        self.assertLess(workflow.index('collect.py --all'),workflow.index('scripts/verify_collection_status.py'))
-        self.assertLess(workflow.index('scripts/verify_collection_status.py'),workflow.index('triton.dashboard --hours'))
+        command = 'python -X utf8 -m monitor.publish_ubs_actions'
+        self.assertIn(command, workflow)
+        self.assertLess(workflow.index(command), workflow.index('triton.dashboard --hours'))
+        self.assertNotIn('continue-on-error', workflow[workflow.index(command):workflow.index('triton.dashboard --hours')])
 
 
 if __name__=='__main__': unittest.main()

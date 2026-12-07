@@ -3,6 +3,7 @@ const $=id=>document.getElementById(id),esc=v=>String(v??'').replace(/[&<>"']/g,
 const stateName={open:'开启中',merged:'已合入',closed:'已关闭未合入'},resultName={success:'成功',failure:'失败',running:'执行中',incomplete:'数据不完整'},kindName={create:'创建 PR',push:'推送提交',retest:'重跑请求',unknown:'请求未关联',note:'评论触发',merge_request:'PR 事件'},taskName={x86:'x86 构建',arm:'ARM 构建',dt:'DT 测试','pre-commit':'pre-commit','issue-check':'Issue 关联',other:'其他子任务'};
 let snapshot,filtered=[],batchList=[],page=1,view='ubs',detailPR=null,detailRepo=null,detailSnapshot=null,detailChoice=null,tritonDetailBatch=null,repositoryIndex=null,repositorySnapshots={},currentRepository='ubs-engine',tritonStatus='loading',tritonError=null,ubsStatus='loading',catalog=null,release=null,pageSize=15,entity='prs',tritonRecordsMode=false,tritonRecSort='duration',tritonRecPs=15,tritonRecPage=1;
 let migrationNotice=null;
+let ubsActionsSnapshot=null, ubsActionsError=null;
 const reloadGate=Metrics.createReloadGate();
 function num(n,d=2){return n==null?'—':Number(n).toLocaleString('zh-CN',{maximumFractionDigits:d,minimumFractionDigits:d});}
 function minute(ms){return Units.minutesValue(ms);}
@@ -59,7 +60,49 @@ function renderRepoAnalysis(){
  drawTasks(s);
  $('chartMetric').onchange=()=>drawTasks(s);
 }
+function renderActions(){
+ const container=$('ubs-actions-view');
+ if(!container)return false;
+ container.hidden=!(ubsActionsSnapshot||repositoryIndex?.actions_snapshot===true)||
+   !['ubs','ubs-repo'].includes(view);
+ if(container.hidden)return false;
+ for(const id of ['ubs-view','ubs-repo-view','repositoryControls','filters','loading'])$(id).hidden=true;
+ $('pageSubtitle').textContent='GitCode Actions · 从 PR 创建到首次明确门禁反馈';
+ if(!ubsActionsSnapshot){
+   container.textContent=ubsActionsError?'无法读取有效的 Actions 快照':'正在读取 Actions 快照…';
+   $('notice').hidden=!ubsActionsError;
+   if(ubsActionsError)$('notice').textContent=ubsActionsError;
+   return true;
+ }
+ const repositories=Object.values(ubsActionsSnapshot.repositories);
+ const selected=view==='ubs-repo'?repositories.find(repo=>repo.meta.repository.split('/').at(-1)===currentRepository):null;
+ const rows=(selected?[selected]:repositories).flatMap(repo=>repo.prs)
+   .sort((a,b)=>b.created_ms-a.created_ms||b.number-a.number);
+ const collected=Date.parse(ubsActionsSnapshot.collected_at);
+ const range=ubsActionsSnapshot.window;
+ const stale=ubsActionsError||Date.now()-Date.parse(range.end_at)>48*60*60*1000;
+ $('range').textContent=date(Date.parse(range.start_at),true)+' → '+date(Date.parse(range.end_at),true);
+ $('snapshotTime').textContent='采集于 '+date(collected);
+ $('branchName').textContent='已纳入的目标分支';
+ $('notice').hidden=!stale;
+ if(stale)$('notice').textContent='当前显示上一次有效的 Actions 快照，采集时间 '+date(collected);
+ $('footerMeta').textContent=rows.length+' 个 PR · GitCode Actions';
+ const coverage=(selected?[selected]:repositories).map(repo=>
+   '<li>'+esc(repo.meta.repository)+' · '+date(repo.meta.effective_start_ms,true)+'</li>').join('');
+ container.innerHTML='<details><summary>各仓数据覆盖起点</summary><ul>'+coverage+'</ul></details>'+
+   window.UBSActions.markup(rows,repositories.map(repo=>repo.meta.repository),selected?.meta.repository||'',
+     {date,minute,esc});
+ container.querySelector('[data-actions-repository]').onchange=event=>{
+   const repo=event.target.value.split('/').at(-1);
+   navigate(repo?Router.formatRoute({view:'projects',project:'ubs',task:'engineering',
+     query:{repository:repo}}):'#projects/ubs/overview');
+ };
+ container.querySelector('[data-actions-export]').onclick=()=>download(
+   window.UBSActions.evidenceRows(rows),'ubs-actions-feedback.csv');
+ return true;
+}
 function render(){
+ if(renderActions())return;
  renderFilterAction();
  if(view==='ubs'){renderRepositories();return}
  if(view!=='ubs-repo'||!snapshot)return;
@@ -83,7 +126,7 @@ function renderTritonView(){const el=document.getElementById('triton-view');if(!
    独立来源记录（不伪造 PR 汇总），排序先于分页、未知值恒列末位。 */
 function tritonRecordList(){const rows=window.tritonPayload&&Array.isArray(window.tritonPayload.batches)?window.tritonPayload.batches:[];return Records.tritonBatchRecords(rows,'github:triton-lang/triton-ascend');}
 function renderTritonRecords(){const el=document.getElementById('triton-view');if(!window.tritonPayload){if(tritonStatus==='failed'){el.innerHTML='<div class="empty">Triton 数据读取失败：'+esc(tritonError||'未知错误')+'。UBS 数据不受影响；请重新加载。</div>';return}if(tritonStatus==='loading'){el.innerHTML='<div class="empty">正在读取 Triton 数据…</div>';return}el.innerHTML='<div class="empty">暂无 Triton 数据</div>';return}const all=tritonRecordList();const raw=window.tritonPayload.batches||[];const batchById=new Map(raw.map(x=>[String(x.id!=null?x.id:x.action_url),x]));const sorted=Records.sortRecords(all,tritonRecSort,'desc');const paged=Records.paginate(sorted,tritonRecPage,tritonRecPs);tritonRecPage=paged.page;const head='<tr><th>批次 / PR</th><th>状态</th><th>开始时间</th><th>E2E</th><th>排队</th><th>来源</th></tr>';const body=paged.rows.map(r=>`<tr data-batch="${esc(r.batch_id)}"${r.pr!=null?' data-pr="'+r.pr+'"':''}><td>${r.pr!=null?`<b class="pr">PR #${r.pr}</b> · ${esc(r.title||'')}<small class="pr-meta">${esc(r.batch_id)}</small>`:`<span class="pr">未知 PR 身份</span><small class="pr-meta">${esc(r.batch_id)}</small>`}</td><td>${pill(r.status)}</td><td>${date(r.start_at)}</td><td><div class="metric-value">${minute(r.duration_ms)}</div><small class="sample">E2E</small></td><td><div class="metric-value">${minute(r.queue_ms)}</div><small class="sample">排队</small></td><td>${link(r.source_url,'查看')}</td></tr>`).join('')||'<tr><td colspan="6"><div class="empty">当前无匹配批次。</div></td></tr>';el.innerHTML=`<section class="panel"><div class="panel-head"><div><h2>批次记录 <span class="count">${paged.total}</span></h2><p>按 Triton 批次稳定身份去重；未知 PR 身份保留独立来源记录，不伪造 PR 汇总。排序先于分页，未知值恒列末位。</p></div></div><div class="table-scroll"><table class="pr-table records"><thead>${head}</thead><tbody>${body}</tbody></table></div><div class="table-foot"><span data-role="rowInfo"></span><div class="pager"><label class="page-size">每页<select data-role="pageSize" aria-label="每页条数"><option value="15">15</option><option value="30">30</option><option value="50">50</option></select></label><label>排序<select data-role="sort" aria-label="排序"><option value="duration">E2E 从长到短</option><option value="start">开始时间从新到旧</option><option value="queue">排队从长到短</option></select></label><button data-role="prev" class="button">上一页</button><span data-role="pageInfo"></span><button data-role="next" class="button">下一页</button></div></div></section>`;const label={duration:'E2E 从长到短；未知最后，同值按批次身份',start:'开始时间从新到旧',queue:'排队从长到短'};el.querySelector('[data-role="rowInfo"]').textContent=`显示 ${paged.total?(paged.page-1)*paged.pageSize+1:0}–${Math.min(paged.page*paged.pageSize,paged.total)} / ${paged.total} 条 · ${label[tritonRecSort]||''}`;el.querySelector('[data-role="pageInfo"]').textContent=`${paged.page} / ${paged.pages}`;el.querySelector('[data-role="prev"]').disabled=paged.page<=1;el.querySelector('[data-role="next"]').disabled=paged.page>=paged.pages;const sortSel=el.querySelector('[data-role="sort"]'),psSel=el.querySelector('[data-role="pageSize"]');sortSel.value=tritonRecSort;psSel.value=String(tritonRecPs);sortSel.onchange=()=>{tritonRecSort=sortSel.value;tritonRecPage=1;renderTritonRecords();syncRecordsUrl('push');};psSel.onchange=()=>{tritonRecPs=Number(psSel.value);tritonRecPage=1;renderTritonRecords();syncRecordsUrl('push');};el.querySelector('[data-role="prev"]').onclick=()=>{tritonRecPage--;renderTritonRecords();syncRecordsUrl('push');};el.querySelector('[data-role="next"]').onclick=()=>{tritonRecPage++;renderTritonRecords();syncRecordsUrl('push');};el.querySelectorAll('tr[data-batch]').forEach(tr=>tr.onclick=e=>{if(e.target.closest('a'))return;const b=batchById.get(tr.dataset.batch);if(b)openTritonDetail(b);});}
-function freshnessText(){const parts=[];if(repositoryIndex?.generated_at)parts.push('UBS '+date(Date.parse(repositoryIndex.generated_at)));if(window.tritonPayload?.collected_at)parts.push('TRITON '+date(Date.parse(window.tritonPayload.collected_at)));return parts.join(' · ');}
+function freshnessText(){const parts=[];const ubsTime=ubsActionsSnapshot?.collected_at||repositoryIndex?.generated_at;if(ubsTime)parts.push('UBS '+date(Date.parse(ubsTime)));if(window.tritonPayload?.collected_at)parts.push('TRITON '+date(Date.parse(window.tritonPayload.collected_at)));return parts.join(' · ');}
 function updateFreshness(){const t=freshnessText();$('freshness').textContent=t?'快照采集 '+t:(ubsStatus==='loading'||tritonStatus==='loading'?'数据读取中…':'快照未读取');}
 /* UDR-017: Triton detail reuses the same #detail skeleton as UBS (batch →
    workflow/attempt → jobs → source evidence), so list/chart/attention can all
@@ -165,7 +208,7 @@ function selectCommunity(event) {
   window.scrollTo({ top: 0, behavior: 'instant' });
 }
 function unavailableProjectTask(route,reason){
- leaveTriton(null);closeDetailContext();view='unsupported';filterUndo=null;$('filters').hidden=true;document.querySelectorAll('main > .export-notice').forEach(n=>n.remove());for(const id of ['ubs-view','ubs-repo-view','triton-view'])$(id).hidden=true;$('project-task-view').hidden=false;
+ leaveTriton(null);closeDetailContext();view='unsupported';filterUndo=null;$('filters').hidden=true;document.querySelectorAll('main > .export-notice').forEach(n=>n.remove());for(const id of ['ubs-view','ubs-repo-view','triton-view','ubs-actions-view'].filter($))$(id).hidden=true;$('project-task-view').hidden=false;
  $('project-task-view').innerHTML=`<h2>${esc(route.project)} · ${esc(route.task)}</h2><p role="status">${esc(reason)}</p><a class="button" href="#projects/ubs/overview">返回总览</a>`;
  markNavActive(route.project||null);
  $('crumb').textContent='监控中心 / '+route.project+' / '+route.task;document.title=route.project+' · '+route.task+' · 未提供';$('pageSubtitle').textContent=reason;
@@ -251,7 +294,7 @@ function applyRoute(route){
   /* TA-007: 重入同一 Triton 路由（如 Triton 数据与 UBS 索引先后到达各触发一次 navigate）
      不得关闭刚由深链接打开的详情；真正离开 triton 或切换 repo 时才关闭。 */
   if(!(prevView==='triton'&&domain==='triton')&&(detailPR||$('detail').open)&&(domain!=='ubs'||!repo||currentRepository!==detailRepo))closeDetailContext();if(!Router.keepPRPage(prevRepo,view,currentRepository))page=1;
- for(const id of ['ubs-view','ubs-repo-view','triton-view'])$(id).hidden=id!==(ubs?(repo?'ubs-repo-view':'ubs-view'):domain+'-view');
+ for(const id of ['ubs-view','ubs-repo-view','triton-view','ubs-actions-view'].filter($))$(id).hidden=id!==(ubs?(repo?'ubs-repo-view':'ubs-view'):domain+'-view');
  document.querySelectorAll('.side-nav [data-nav]').forEach(a=>a.classList.toggle('active',false));markNavActive(domain==='triton'?'triton':'ubs');
  if(repo){$('repoMain').hidden=false;}
  $('repositoryControls').hidden=!repo;$('filters').hidden=!ubs||(cross?!repositoryIndex:!snapshot);
@@ -304,6 +347,7 @@ function applyRoute(route){
       : '无法读取看板：'+ubsIndexError+'。请重新加载快照。';
   }
   if(ubs&&!cross&&!snapshot&&repositoryIndex){$('loading').textContent=entry?.status==='failed'?'该仓库'+(entry.error||'数据不可用')+'。其他仓库与 Triton 数据不受影响。':'该仓库尚无可用快照。可查看其他仓库，或稍后重新加载。';for(const id of ['repoMain'])$(id).hidden=true;$('footerMeta').textContent=currentRepository+(entry?.status==='failed'?' · 快照读取失败':' · 未获取数据');}
+ if(renderActions())return;
  if(repo&&snapshot){
   renderRepoAnalysis();
   renderEntityChrome();
@@ -366,10 +410,25 @@ async function load(manual=false){
  ubsStatus='loading';tritonStatus='loading';tritonError=null;ubsIndexError=null;
  for(const controller of activeReads)controller.abort();activeReads.clear();
  const tritonTask=(async()=>{try{const d=await readJSON('data/triton.json','Triton 数据');if(!d||typeof d!=='object'||!Array.isArray(d.batches))throw Error('Triton 数据格式无效');const ws=Date.parse(d.window_start),we=Date.parse(d.window_end);if(!Number.isFinite(ws)||!Number.isFinite(we)||we<ws)throw Error('Triton 数据时间窗无效（window_end 早于 window_start 或不可解析）');if(reloadGate.isCurrent(gen)){window.tritonPayload=window.normalizeE2ePayload(d);tritonStatus='ok'}}catch(err){if(reloadGate.isCurrent(gen)){tritonStatus='failed';tritonError=err.message}}})();
+ let actionsTask;
+ const loadActions=async()=>{
+  if(!window.UBSActions)return;
+  try{
+   const data=await readJSON('data/ubs-actions.json','UBS Actions 快照');
+   if(!window.UBSActions.validSnapshot(data))throw Error('Actions 快照格式无效');
+   if(!reloadGate.isCurrent(gen))return;
+   ubsActionsSnapshot=data;ubsActionsError=null;
+  }catch(err){
+   if(!reloadGate.isCurrent(gen))return;
+   ubsActionsError=err.message;
+  }
+  updateFreshness();
+  renderActions();
+ };
  tritonTask.then(()=>{if(!reloadGate.isCurrent(gen))return;updateFreshness();if(view==='triton')renderRefreshedRoute();});
  const shellTask=(async()=>{let cat=null,rel=null;try{cat=await readJSON('data/catalog.json','项目目录');}catch(err){}try{rel=await readJSON('data/release.json','发布状态');}catch(err){}if(!reloadGate.isCurrent(gen))return;catalog=cat;release=rel;})();
  try{
- $('loading').hidden=true;const skel=n=>Array.from({length:n},()=>`<div class="skel skel-card"></div>`).join(''),skelRows=(n,c)=>Array.from({length:n},()=>`<tr><td colspan="${c}"><div class="skel skel-row"></div></td></tr>`).join('');if(!repositoryIndex){$('kpis').innerHTML=skel(5);$('repositoryKpis').innerHTML=skel(5);$('prRows').innerHTML=skelRows(5,9);$('repositoryRows').innerHTML=skelRows(5,8);}const index=await readJSON('data/repositories.json','仓库索引');if(!Array.isArray(index.repositories))throw Error('仓库索引格式无效');if(!reloadGate.isCurrent(gen))return;const snapshots={};await Promise.all(index.repositories.map(async entry=>{if(!entry.snapshot)return;try{const data=await readJSON('data/'+entry.snapshot,'仓库快照');if(!data.meta||!Array.isArray(data.prs)||data.meta.repository!==entry.repository)throw Error('仓库快照格式或归属不匹配');snapshots[entry.name]=data}catch(error){entry.status='failed';entry.error='快照读取失败：'+error.message;const prior=repositorySnapshots[entry.name];if(prior?.meta?.repository===entry.repository&&Array.isArray(prior.prs))snapshots[entry.name]=prior;}}));if(!reloadGate.isCurrent(gen))return;repositoryIndex=index;repositorySnapshots=snapshots;ubsStatus='ok';$('repositorySelect').innerHTML=index.repositories.map(r=>`<option value="${esc(r.name)}">${esc(r.name)}</option>`).join('');$('loading').hidden=true;updateFreshness();if(view!=='triton')renderRefreshedRoute();
+ $('loading').hidden=true;const skel=n=>Array.from({length:n},()=>`<div class="skel skel-card"></div>`).join(''),skelRows=(n,c)=>Array.from({length:n},()=>`<tr><td colspan="${c}"><div class="skel skel-row"></div></td></tr>`).join('');if(!repositoryIndex){$('kpis').innerHTML=skel(5);$('repositoryKpis').innerHTML=skel(5);$('prRows').innerHTML=skelRows(5,9);$('repositoryRows').innerHTML=skelRows(5,8);}const index=await readJSON('data/repositories.json','仓库索引');if(!Array.isArray(index.repositories))throw Error('仓库索引格式无效');if(!reloadGate.isCurrent(gen))return;const snapshots={};await Promise.all(index.repositories.map(async entry=>{if(!entry.snapshot)return;try{const data=await readJSON('data/'+entry.snapshot,'仓库快照');if(!data.meta||!Array.isArray(data.prs)||data.meta.repository!==entry.repository)throw Error('仓库快照格式或归属不匹配');snapshots[entry.name]=data}catch(error){entry.status='failed';entry.error='快照读取失败：'+error.message;const prior=repositorySnapshots[entry.name];if(prior?.meta?.repository===entry.repository&&Array.isArray(prior.prs))snapshots[entry.name]=prior;}}));if(!reloadGate.isCurrent(gen))return;repositoryIndex=index;repositorySnapshots=snapshots;if(index.actions_snapshot===true)actionsTask=loadActions();ubsStatus='ok';$('repositorySelect').innerHTML=index.repositories.map(r=>`<option value="${esc(r.name)}">${esc(r.name)}</option>`).join('');$('loading').hidden=true;updateFreshness();if(view!=='triton')renderRefreshedRoute();
  }catch(e){
   if(!reloadGate.isCurrent(gen))return;
   ubsStatus='failed';
@@ -377,11 +436,11 @@ async function load(manual=false){
   if(!repositoryIndex)for(const id of ['kpis','repositoryKpis','prRows','repositoryRows'])$(id).innerHTML='';
   if(view!=='triton')renderRefreshedRoute();
  }finally{
-  if(manual)await Promise.all([tritonTask,shellTask]);
+  if(manual)await Promise.all([tritonTask,shellTask,actionsTask]);
   if(manual&&reloadGate.isCurrent(gen)){
    $('reload').disabled=false;
    const issues=repositoryIndex?.repositories.some(entry=>entry.error?.startsWith('快照读取失败'));
-   $('refreshStatus').textContent=ubsStatus==='ok'&&tritonStatus==='ok'&&!issues?'快照已刷新':'刷新遇到问题，请查看页面提示';
+   $('refreshStatus').textContent=ubsStatus==='ok'&&tritonStatus==='ok'&&!issues&&!ubsActionsError?'快照已刷新':'刷新遇到问题，请查看页面提示';
   }
  }
 }

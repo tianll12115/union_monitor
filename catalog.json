@@ -6,10 +6,12 @@
     "github": {"provider": "github", "base_url": "https://github.com"}
   },
   "collectors": {
+    "gitcode-actions-v1": {"entrypoint": "monitor.adapters.gitcode_actions", "cache_version": 1},
     "gitcode-jenkins-v1": {"entrypoint": "monitor.adapters.gitcode_jenkins", "cache_version": 1},
     "github-actions-v1": {"entrypoint": "monitor.adapters.github_actions", "cache_version": 1}
   },
   "metric_profiles": {
+    "ubs-actions-first-feedback-v1": {"sample_unit": "pr", "duration_unit": "ms"},
     "ubs-pr-representative-v1": {"sample_unit": "pr_representative", "duration_unit": "ms"},
     "triton-commit-attempt-v1": {"sample_unit": "commit_or_attempt_batch", "duration_unit": "ms"}
   },
@@ -22,21 +24,21 @@
       "project_id": "ubs",
       "display_name": "openEuler UBS",
       "enabled": true,
-      "collector": "gitcode-jenkins-v1",
-      "metric_profile": "ubs-pr-representative-v1",
+      "collector": "gitcode-actions-v1",
+      "metric_profile": "ubs-actions-first-feedback-v1",
       "view_profile": "pr-representative-v1",
       "window": {"time_basis": "pr_created_at", "hours": 720},
       "timeout_minutes": 180,
       "repositories": [
-        {"repository_id": "gitcode:openeuler/ubs-engine", "target_branches": ["master"]},
-        {"repository_id": "gitcode:openeuler/ubs-comm", "target_branches": ["master"]},
+        {"repository_id": "gitcode:openeuler/ubs-engine", "target_branches": ["master","br_UnifiedBus"]},
+        {"repository_id": "gitcode:openeuler/ubs-comm", "target_branches": ["master","br_release_20260930"]},
         {"repository_id": "gitcode:openeuler/ubs-virt", "target_branches": ["master"]},
-        {"repository_id": "gitcode:openeuler/ubs-io", "target_branches": ["master"]},
-        {"repository_id": "gitcode:openeuler/ubs-mem", "target_branches": ["master"]},
-        {"repository_id": "gitcode:openeuler/OmniStateStore", "target_branches": ["master"]},
+        {"repository_id": "gitcode:openeuler/ubs-io", "target_branches": ["master","develop"]},
+        {"repository_id": "gitcode:openeuler/ubs-mem", "target_branches": ["master","openEuler-24.03-LTS-SP3","openEuler-24.03-LTS-SP4"]},
+        {"repository_id": "gitcode:openeuler/OmniStateStore", "target_branches": ["master","falcon","br_bk26_630"]},
         {"repository_id": "gitcode:openeuler/ham", "target_branches": ["master"]},
-        {"repository_id": "gitcode:openeuler/ubturbo", "target_branches": ["master"]},
-        {"repository_id": "gitcode:openeuler/ubs-atomic", "target_branches": ["master"]}
+        {"repository_id": "gitcode:openeuler/ubturbo", "target_branches": ["master","br_UnifiedBus"]},
+        {"repository_id": "gitcode:openeuler/ubs-atomic", "target_branches": ["master","openEuler-24.03-LTS-SP3"]}
       ]
     },
     {

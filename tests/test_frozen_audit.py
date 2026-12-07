@@ -173,6 +173,27 @@ class FrozenUbsBoundaryTests(unittest.TestCase):
         self.assertEqual((triton['npu_points'], len(triton['warnings']),
                           len({w['batch'] for w in triton['warnings']})), (48, 9, 5))
 
+    def test_actions_index_without_historical_snapshots_is_auditable(self):
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as folder:
+            data = Path(folder)
+            repository = "openeuler/ubs-engine"
+            index = {"actions_snapshot": True, "repositories": [{"repository": repository}]}
+            payload = {
+                "collector": "gitcode-actions-v1", "errors": [],
+                "repositories": {"gitcode:" + repository: {
+                    "meta": {"repository": repository, "expected_prs": 1, "collected_prs": 1},
+                    "prs": [{"number": 12, "repository": repository, "runs": []}],
+                }},
+            }
+            (data / "ubs-actions.json").write_text(json.dumps(payload), encoding="utf-8")
+            self.assertEqual(self.audit_ubs_snapshots(data, index), (Counter(), 0, 0))
+            payload["repositories"]["gitcode:" + repository]["meta"]["expected_prs"] = 2
+            (data / "ubs-actions.json").write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                self.audit_ubs_snapshots(data, index)
+
     def test_local_ubs_boundaries_stay_traceable(self):
         # REQ-046 AC03: whatever snapshot is on disk keeps every boundary
         # category countable; while the disk still carries the audit freeze
@@ -181,10 +202,36 @@ class FrozenUbsBoundaryTests(unittest.TestCase):
         if not index_path.exists():
             self.skipTest('no local UBS snapshot (collect or restore first)')
         index = json.loads(index_path.read_text(encoding='utf-8'))
+        counters, prs, batches = self.audit_ubs_snapshots(index_path.parent, index)
+        self.assertEqual(sum(v for k, v in counters.items() if k.startswith('status_')), batches)
+        self.assertNotIn('status_cancelled', counters)
+        if (prs, batches) == (203, 826):
+            frozen = self.evidence['ubs']['known_gaps']
+            self.assertEqual({k: counters[k] for k in frozen}, dict(frozen))
+
+    def audit_ubs_snapshots(self, data, index):
+        actions = index.get('actions_snapshot') is True
+        if actions:
+            snapshot = json.loads((data / 'ubs-actions.json').read_text(encoding='utf-8'))
+            self.assertEqual(snapshot['collector'], 'gitcode-actions-v1')
+            self.assertEqual(snapshot['errors'], [])
+            repositories = snapshot['repositories']
+            self.assertEqual(set(repositories), {'gitcode:' + entry['repository'] for entry in index['repositories']})
+            for repo_id, repository in repositories.items():
+                prs = repository['prs']
+                meta = repository['meta']
+                self.assertEqual('gitcode:' + meta['repository'], repo_id)
+                self.assertEqual(len(prs), meta['expected_prs'])
+                self.assertEqual(len(prs), meta['collected_prs'])
+                self.assertEqual(len(prs), len({pr['number'] for pr in prs}))
+                self.assertTrue(all(pr['repository'] == meta['repository'] for pr in prs))
+
         counters = Counter()
         prs = batches = 0
         for entry in index['repositories']:
-            snapshot = json.loads((ROOT / 'web' / 'data' / entry['snapshot']).read_text(encoding='utf-8'))
+            if actions and not entry.get('snapshot'):
+                continue
+            snapshot = json.loads((data / entry['snapshot']).read_text(encoding='utf-8'))
             prs += len(snapshot['prs'])
             for pr in snapshot['prs']:
                 ids = {e['id'] for e in pr['events']}
@@ -196,11 +243,7 @@ class FrozenUbsBoundaryTests(unittest.TestCase):
                     counters['cancelled'] += bool(b.get('cancelled'))
                     counters['missing_request'] += b.get('request_ms') is None
                     counters['orphan_nonempty_event'] += bool(b.get('event_id')) and b['event_id'] not in ids
-        self.assertEqual(sum(v for k, v in counters.items() if k.startswith('status_')), batches)
-        self.assertNotIn('status_cancelled', counters)  # UBS cancelled is an orthogonal flag, not a status
-        if (prs, batches) == (203, 826):
-            frozen = self.evidence['ubs']['known_gaps']
-            self.assertEqual({k: counters[k] for k in frozen}, dict(frozen))
+        return counters, prs, batches
 
 
 class ContractShapeTests(unittest.TestCase):

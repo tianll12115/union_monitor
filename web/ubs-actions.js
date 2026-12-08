@@ -33,7 +33,10 @@
               const label = (name || '').toLowerCase();
               const kind = /x86|amd64/.test(label) ? 'x86' :
                 /aarch64|arm64/.test(label) ? 'arm' : /(^|[-_ ])dt($|[-_ ])/.test(label) ? 'dt' : 'other';
-              return {kind, name, number: ordinal + 1, url: url + '#' + encodeURIComponent(job.id),
+              const group = /^build[-_]/.test(label) ? 'build'
+                : /^ut[-_ ]/.test(label) ? 'ut'
+                : /(^it[-_ ]|[-_ ]it$)/.test(label) ? 'it' : null;
+              return {kind, group, name, number: ordinal + 1, url: url + '#' + encodeURIComponent(job.id),
                 result: {COMPLETED: 'SUCCESS', FAILED: 'FAILURE'}[job.status] || job.status,
                 queue_ms: job.queue_ms, duration_ms: job.duration_ms,
                 total_ms: job.queue_ms == null || job.duration_ms == null ? null : job.queue_ms + job.duration_ms,

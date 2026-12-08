@@ -85,3 +85,17 @@ test('uses actual engine build, unit test and integration task durations', () =>
   assert.equal(m.it.total_ms, 91);
   assert.equal(core.aggregate([projected], ['build','ut','it']).it.total.n, 1);
 });
+
+test('record maxima are independent across runs and absent times stay unknown', () => {
+  const pr = {runs:[
+    {start_ms:100, end_ms:900, jobs:[{queue_ms:0},{queue_ms:200}]},
+    {start_ms:1000, end_ms:1300, jobs:[{queue_ms:450}]},
+    {start_ms:1400, end_ms:null, jobs:[{queue_ms:null}]},
+    {start_ms:1500, end_ms:1450, jobs:[{queue_ms:-40}]},
+  ]};
+  const core = require('../web/core.js');
+  assert.deepEqual(core.prRunMaxima(pr), {duration_ms:800,queue_ms:450});
+  assert.deepEqual(core.prRunMaxima({runs:[]}), {duration_ms:null,queue_ms:null});
+  assert.deepEqual(core.prRunMaxima({runs:[{start_ms:50,end_ms:50,jobs:[{queue_ms:0}]}]}),
+    {duration_ms:0,queue_ms:0});
+});

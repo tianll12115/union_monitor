@@ -13,8 +13,10 @@ test('shows Actions feedback, filters repositories, exports evidence and retains
         title: slug + ' gate', url: 'https://gitcode.com/' + repository + '/pull/' + number,
         feedback: {feedback_ms: latency, feedback_status: 'failed', feedback_run_id: 'run-a',
           pass_ms: null, rerun: false},
-        runs: [{id: 'run-a', workflow: 'gate.yml', event: 'MR', status: 'failed',
-          sha: 'abcdef', jobs: [{id: 'job-1', name: slug === 'ubs-engine' ? 'Build_ubs_engine_compile' : 'Compile', status: 'FAILED', queue_ms: 100, duration_ms: 200}]}]}],
+        runs: [{id: 'run-a', workflow: 'gate.yml', event: 'MR', status: 'failed', start_ms: +start, end_ms: +start + 120000,
+          sha: 'abcdef', jobs: [{id: 'job-1', name: slug === 'ubs-engine' ? 'Build_ubs_engine_compile' : 'Compile', status: 'FAILED', queue_ms: 100, duration_ms: 200}]},
+          {id: 'run-b', workflow: 'gate.yml', event: 'MR', status: 'passed', start_ms: +start + 200000,
+            end_ms: +start + 260000, jobs: [{id: 'job-2', name: 'Compile', status: 'COMPLETED', queue_ms: 30000}]}]}],
     };
   }
   const payload = {project_id: 'ubs', collector: 'gitcode-actions-v1', collected_at: end.toISOString(),
@@ -34,7 +36,23 @@ test('shows Actions feedback, filters repositories, exports evidence and retains
   await expect(page.locator('#repositoryKpis')).toContainText('首次门禁反馈');
   await expect(page.locator('#repositoryRows')).toContainText('ubs-engine');
   await page.locator('#repositoryRows').getByRole('link', {name: /ubs-engine/}).click();
-  await expect(page.locator('#recordHead')).toContainText('集成测试');
+  await expect(page.locator('#recordHead th')).toHaveCount(7);
+  await expect(page.locator('#recordHead')).toContainText('最长门禁耗时');
+  await expect(page.locator('#recordHead')).toContainText('最长排队耗时');
+  await expect(page.locator('#recordHead')).not.toContainText(/首次门禁|构建|单元测试|集成测试/);
+  const row = page.locator('#prRows tr[data-pr="42"]');
+  await expect(row.locator('td')).toHaveCount(7);
+  await expect(row.locator('td').nth(4)).toHaveText('2.00');
+  await expect(row.locator('td').nth(5)).toHaveText('0.50');
+  const aligned = await row.evaluate(tr => {
+    const headers = tr.closest('table').tHead.rows[0].cells;
+    return [4,5].every(i => {
+      const a=headers[i], b=tr.cells[i];
+      return a.getBoundingClientRect().right===b.getBoundingClientRect().right &&
+        getComputedStyle(a).textAlign==='right' && getComputedStyle(b).textAlign==='right';
+    });
+  });
+  expect(aligned).toBe(true);
   await expect(page.locator('#taskChart .task-bar').first()).toContainText('n=1');
   await page.locator('#backRepositories').click();
   await page.locator('#repositoryRows').getByRole('link', {name: /ubs-virt/}).click();
@@ -50,7 +68,9 @@ test('shows Actions feedback, filters repositories, exports evidence and retains
   await page.keyboard.press('Escape');
   const download = page.waitForEvent('download');
   await page.locator('#export').click();
-  expect((await download).suggestedFilename()).toBe('ubs-virt-pr-summary.csv');
+  const file = await download;
+  expect(file.suggestedFilename()).toBe('ubs-virt-pr-summary.csv');
+  expect(require('node:fs').readFileSync(await file.path(),'utf8')).toContain('最长门禁耗时 ms');
   error = true;
   allowError(page, entry => entry.url?.includes('/data/ubs-actions.json'));
   await page.locator('#reload').click();

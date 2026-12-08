@@ -1,20 +1,14 @@
-"""Collect the scheduled UBS Actions cohort and stage it for Pages."""
+"""Collect the UBS Actions cohort and stage it for Pages."""
 
 import json
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from repository_store import atomic_json
 from .adapters.gitcode_actions import collect
 from .context import RunContext, iso_utc
-
-
-def scheduled_cutoff(now):
-    now = now.astimezone(timezone.utc)
-    cutoff = now.replace(hour=23, minute=30, second=0, microsecond=0)
-    return iso_utc(cutoff if now >= cutoff else cutoff - timedelta(days=1))
 
 
 def refresh(root, project, cutoff, collector=collect):
@@ -50,10 +44,12 @@ def refresh(root, project, cutoff, collector=collect):
 
 
 def main():
+    # Keep one cutoff at the same precision as GitCode's PR timestamps.
+    cutoff = iso_utc(datetime.now(timezone.utc).replace(microsecond=0))
     root = Path(__file__).resolve().parents[1]
     catalog = json.loads((root / "catalog.json").read_text("utf-8"))
     project = next(project for project in catalog["projects"] if project["project_id"] == "ubs")
-    report = refresh(root, project, scheduled_cutoff(datetime.now(timezone.utc)))
+    report = refresh(root, project, cutoff)
     print(json.dumps(report, ensure_ascii=False))
 
 

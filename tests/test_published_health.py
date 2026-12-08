@@ -77,6 +77,64 @@ class PublishedHealthTests(unittest.TestCase):
             with self.subTest(kwargs=kwargs):
                 self.assertFalse(self.inspect(**kwargs)["success"])
 
+    def inspect_actions(self, cutoff, **overrides):
+        from triton.quality import fingerprint
+        from triton.verify_deployment import sha256_bytes
+        from validate_bundle import recompute_fingerprint
+
+        window = {"end_at": cutoff} if cutoff is not None else None
+        ubs = {"project_id": "ubs", "collector": "gitcode-actions-v1", "errors": [],
+               "collected_at": "2026-12-08T10:00:00Z", "window": window,
+               "repositories": {"gitcode:openeuler/ubs-engine": {"prs": []}}, **overrides}
+        index = {"actions_snapshot": True, "repositories": [
+            {"name": "ubs-engine", "repository": "openeuler/ubs-engine", "status": "pending"},
+        ]}
+        triton = {"collected_at": "2026-12-08T10:15:00Z"}
+
+        def as_bytes(data):
+            return json.dumps(data).encode("utf-8")
+
+        files = {"repositories.json": as_bytes(index), "ubs-actions.json": as_bytes(ubs)}
+        digests = {name: sha256_bytes(content) for name, content in files.items()}
+        files.update({
+            "ubs-manifest.json": as_bytes({"files": digests, "fingerprint": recompute_fingerprint(digests)}),
+            "triton-manifest.json": as_bytes({"sha256": fingerprint(triton)}),
+            "triton.json": as_bytes(triton),
+        })
+
+        def fetch(url):
+            return files[url.rsplit("/", 1)[-1]]
+
+        with patch("scripts.published_health.verify_deployment.fetch", side_effect=fetch):
+            return inspect_site("https://example.test/monitor", clock("2026-12-08T20:00:00+08:00"))
+
+    def test_actions_freshness_uses_cutoff_without_legacy_index_metadata(self):
+        cutoff = "2026-12-08T08:21:00Z"
+        report = self.inspect_actions(cutoff)
+        self.assertTrue(report["success"], report["problems"])
+        self.assertEqual(report["timestamps"]["ubs"], cutoff)
+
+    def test_republished_actions_cutoff_stays_overdue(self):
+        cutoff = "2026-12-06T23:30:00Z"
+        report = self.inspect_actions(cutoff)
+        self.assertFalse(report["success"])
+        self.assertEqual(report["timestamps"]["ubs"], cutoff)
+        self.assertEqual(len(report["problems"]), 1)
+        self.assertIn("overdue planned slot", report["problems"][0])
+
+    def test_fresh_incomplete_actions_bundle_is_unhealthy(self):
+        for overrides in ({"errors": ["collection failed"]}, {"repositories": {}}):
+            with self.subTest(overrides=overrides):
+                report = self.inspect_actions("2026-12-08T08:21:00Z", **overrides)
+                self.assertFalse(report["success"])
+                self.assertIn("ubs: incomplete Actions snapshot", report["problems"])
+
+    def test_actions_missing_cutoff_is_invalid(self):
+        report = self.inspect_actions(None)
+        self.assertFalse(report["success"])
+        self.assertEqual(len(report["problems"]), 1)
+        self.assertIn("ubs: invalid collection time", report["problems"][0])
+
     def test_manifest_path_cannot_escape_public_directory(self):
         for path in ("../token", "/absolute", "https://elsewhere.test/data", "a\\b"):
             with self.subTest(path=path), self.assertRaises(ValueError):

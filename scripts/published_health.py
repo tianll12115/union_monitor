@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 
 from triton import verify_deployment
+from validate_bundle import valid_actions_snapshot
 
 SHANGHAI = timezone(timedelta(hours=8))
 SITE = "https://tianli-backkom.github.io/union_monitor"
@@ -69,12 +70,22 @@ def inspect_site(site, now):
             site, Path(directory, "triton-manifest.json"), Path(directory, "ubs-manifest.json"))
         index = json.loads(verify_deployment.fetch(base + "repositories.json"))
         payload = json.loads(verify_deployment.fetch(base + "triton.json"))
-        timestamps = {"ubs": index.get("generated_at"), "triton": payload.get("collected_at")}
+        actions_snapshot = index.get("actions_snapshot") is True
+        if actions_snapshot:
+            actions = json.loads(verify_deployment.fetch(base + "ubs-actions.json"))
+            if not valid_actions_snapshot(actions, index):
+                problems.append("ubs: incomplete Actions snapshot")
+            window = actions.get("window") if isinstance(actions, dict) else None
+            # A newly collected or republished snapshot can still cover an older window.
+            ubs_timestamp = window.get("end_at") if isinstance(window, dict) else None
+        else:
+            ubs_timestamp = index.get("generated_at")
+        timestamps = {"ubs": ubs_timestamp, "triton": payload.get("collected_at")}
         problems.extend(check_freshness(timestamps, now))
         entries = index.get("repositories")
         if not isinstance(entries, list) or not entries:
             problems.append("ubs: no repository entries")
-        else:
+        elif not actions_snapshot:
             for entry in entries:
                 if entry.get("status") != "success" or entry.get("meta", {}).get("errors"):
                     problems.append(f"ubs/{entry.get('name')}: collection not successful")

@@ -226,14 +226,28 @@ class CollectionTests(unittest.TestCase):
         self.assertIsNone(result["feedback_ms"])
         self.assertEqual(result["pass_ms"], 100)
 
-    def test_daily_cutoff_and_failed_refresh_preserve_previous_snapshot(self):
+    def test_publisher_uses_actual_start_for_every_workflow_trigger(self):
+        from contextlib import redirect_stdout
         from datetime import datetime, timezone
+        from io import StringIO
+        from unittest.mock import patch
+        from monitor import publish_ubs_actions as publisher
+
+        actual_start = datetime(2026, 12, 8, 8, 21, 0, 789123, tzinfo=timezone.utc)
+        for event in ("schedule", "push", "workflow_dispatch"):
+            with self.subTest(event=event), patch.dict(publisher.os.environ, {"GITHUB_EVENT_NAME": event}):
+                with patch.object(publisher, "datetime") as clock, redirect_stdout(StringIO()):
+                    clock.now.return_value = actual_start
+                    with patch.object(publisher, "refresh", return_value={}) as refresh:
+                        publisher.main()
+                    self.assertEqual(refresh.call_args.args[2], "2026-12-08T08:21:00Z")
+                    clock.now.assert_called_once_with(timezone.utc)
+
+    def test_failed_refresh_preserves_previous_snapshot(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory
-        from monitor.publish_ubs_actions import refresh, scheduled_cutoff
+        from monitor.publish_ubs_actions import refresh
 
-        self.assertEqual(scheduled_cutoff(datetime(2026, 12, 7, 23, 29, tzinfo=timezone.utc)),
-                         "2026-12-06T23:30:00Z")
         with TemporaryDirectory() as temp:
             root = Path(temp)
             path = root / "web" / "data" / "ubs-actions.json"

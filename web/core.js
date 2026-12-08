@@ -60,7 +60,8 @@
   function prRunMaxima(pr){
     let duration_ms=null, queue_ms=null;
     for(const run of pr.runs||[]){
-      if(Number.isFinite(run.start_ms)&&Number.isFinite(run.end_ms)&&run.end_ms>=run.start_ms){
+      if(['passed','failed'].includes(run.outcome??run.status)&&
+          Number.isFinite(run.start_ms)&&Number.isFinite(run.end_ms)&&run.end_ms>=run.start_ms){
         const span=run.end_ms-run.start_ms;
         duration_ms=duration_ms===null?span:Math.max(duration_ms,span);
       }

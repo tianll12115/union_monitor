@@ -13,6 +13,8 @@
 
 这是启动日程，不是更新时间保证。两流程共用 `pages` 并发组且 `cancel-in-progress: false`，保护正在运行的构建；排队中的运行遵循平台默认替换规则（queue: single，同组仅保留最新排队运行）。构建门禁失败会阻止该构建进入部署；部署后的验证失败不会自动回滚。
 
+UBS 九仓的 30 天统计窗口统一以本轮采集的实际启动时间为截止点。
+
 [统一 shadow 流程](../.github/workflows/unified-shadow.yml) 仅手动生成候选工件，不部署 Pages。完整任务导航、统一数据版本发布、全站可信回退及自动回滚尚未上线；当前新路由提供已有项目能力的兼容入口，未提供的任务会明确说明。目标态与迁移约束见 [产品方案](design/2026-10-10-unified-dashboard-product.md)、[技术方案](design/2026-10-10-unified-dashboard-architecture.md)。
 
 ## 手动采集

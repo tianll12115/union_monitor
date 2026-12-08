@@ -1,7 +1,8 @@
 const {test, expect, allowError} = require('./error-guard');
 
 test('shows Actions feedback, filters repositories, exports evidence and retains stale data', async ({page}) => {
-  const end = new Date();
+  const collected = new Date();
+  const end = new Date(collected.getTime() - 3600000);
   const start = new Date(end.getTime() - 30 * 86400000);
   const repos = {};
   for (const [slug, number, latency] of [['ubs-engine', 42, 300000], ['ubs-virt', 11, 600000]]) {
@@ -16,10 +17,12 @@ test('shows Actions feedback, filters repositories, exports evidence and retains
         runs: [{id: 'run-a', workflow: 'gate.yml', event: 'MR', status: 'failed', start_ms: +start, end_ms: +start + 120000,
           sha: 'abcdef', jobs: [{id: 'job-1', name: slug === 'ubs-engine' ? 'Build_ubs_engine_compile' : 'Compile', status: 'FAILED', queue_ms: 100, duration_ms: 200}]},
           {id: 'run-b', workflow: 'gate.yml', event: 'MR', status: 'passed', start_ms: +start + 200000,
-            end_ms: +start + 260000, jobs: [{id: 'job-2', name: 'Compile', status: 'COMPLETED', queue_ms: 30000}]}]}],
+            end_ms: +start + 1927000, jobs: [{id: 'job-2', name: 'Compile', status: 'COMPLETED', queue_ms: 30000}]},
+          {id: 'run-c', workflow: 'gate.yml', event: 'MR', status: 'unassociated', outcome: 'cancelled',
+            start_ms: +start + 2000000, end_ms: +start + 50509000, jobs: []}]}],
     };
   }
-  const payload = {project_id: 'ubs', collector: 'gitcode-actions-v1', collected_at: end.toISOString(),
+  const payload = {project_id: 'ubs', collector: 'gitcode-actions-v1', collected_at: collected.toISOString(),
     window: {start_at: start.toISOString(), end_at: end.toISOString()}, errors: [], repositories: repos};
   await page.route('**/data/repositories.json', route => route.fulfill({json: {
     actions_snapshot: true, start_ms: +start, end_ms: +end, generated_at: end.toISOString(),
@@ -40,9 +43,12 @@ test('shows Actions feedback, filters repositories, exports evidence and retains
   await expect(page.locator('#recordHead')).toContainText('最长门禁耗时');
   await expect(page.locator('#recordHead')).toContainText('最长排队耗时');
   await expect(page.locator('#recordHead')).not.toContainText(/首次门禁|构建|单元测试|集成测试/);
+  const cutoff = end.toLocaleString('sv-SE', {timeZone: 'Asia/Shanghai'});
+  await expect(page.locator('#recordHint')).toContainText(`数据截至 ${cutoff}（北京时间）`);
   const row = page.locator('#prRows tr[data-pr="42"]');
   await expect(row.locator('td')).toHaveCount(7);
-  await expect(row.locator('td').nth(4)).toHaveText('2.00');
+  await expect(row.locator('td').nth(4)).toHaveText('28.78');
+  await expect(row.locator('td').nth(4).locator('.metric-value')).toHaveAttribute('title', '1,727.000 s');
   await expect(row.locator('td').nth(5)).toHaveText('0.50');
   const aligned = await row.evaluate(tr => {
     const headers = tr.closest('table').tHead.rows[0].cells;
@@ -70,7 +76,9 @@ test('shows Actions feedback, filters repositories, exports evidence and retains
   await page.locator('#export').click();
   const file = await download;
   expect(file.suggestedFilename()).toBe('ubs-virt-pr-summary.csv');
-  expect(require('node:fs').readFileSync(await file.path(),'utf8')).toContain('最长门禁耗时 ms');
+  const contents = require('node:fs').readFileSync(await file.path(),'utf8');
+  expect(contents).toContain('最长门禁耗时 ms');
+  expect(contents).toContain('"1727000","30000"');
   error = true;
   allowError(page, entry => entry.url?.includes('/data/ubs-actions.json'));
   await page.locator('#reload').click();

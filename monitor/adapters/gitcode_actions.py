@@ -108,29 +108,32 @@ def normalize_run(raw, pr, revisions, cutoff_ms, *, required_jobs=()):
                   and type(started) is int and 0 <= started - item["time_ms"] <= 10000]
         if len(merges) == 1:
             revision_sha = merges[0]["sha"]
-    status = "pending"
+    # Run outcomes require PR identity. Feedback also requires a verified revision.
+    outcome = "pending"
     feedback = None
-    if revision_sha is None:
-        status = "unassociated"
+    if not same_pr:
+        outcome = "unassociated"
     elif elapsed(started, ended) is not None and ended <= cutoff_ms:
-        status = {
+        outcome = {
             "COMPLETED": "passed", "FAILED": "failed",
             "CANCELED": "cancelled", "IGNORED": "skipped", "SKIPPED": "skipped",
         }.get(raw.get("status"), "pending")
-        if status == "passed":
+        if outcome == "passed":
             completed = {job["name"] for job in jobs.values() if job["status"] == "COMPLETED"}
             if set(required_jobs) <= completed:
                 feedback = ended
             elif failed_at:
-                status, feedback = "failed", min(failed_at)
+                outcome, feedback = "failed", min(failed_at)
             else:
-                status = "unverified"
-        elif status == "failed":
+                outcome = "unverified"
+        elif outcome == "failed":
             feedback = min((time for time in failed_at if time <= ended), default=ended)
     return {
         "id": raw["workflow_run_id"], "sha": revision_sha,
         "reported_sha": sha, "workflow": raw["file_path"], "event": raw["event"],
-        "attempt": raw.get("attempt"), "number": raw.get("run_number"), "status": status, "feedback_ms": feedback,
+        "attempt": raw.get("attempt"), "number": raw.get("run_number"), "outcome": outcome,
+        "status": outcome if revision_sha is not None else "unassociated",
+        "feedback_ms": feedback if revision_sha is not None else None,
         "start_ms": started, "end_ms": ended if type(ended) is int and ended <= cutoff_ms else None,
         "jobs": list(jobs.values()),
     }

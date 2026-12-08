@@ -48,10 +48,11 @@
             const unresolved = run.status === 'unassociated' || run.status === 'unverified';
             const reasons = unresolved ? [run.status === 'unassociated' ? '运行版本未核实' : '必需检查未核实'] : [];
             issues.push(...reasons);
-            return {run_id: run.id, number: run.number ?? run.id.slice(0, 8), url, status, eligible: !unresolved && e2e != null,
+            return {run_id: run.id, number: run.number ?? run.id.slice(0, 8), url, status,
+              eligible: ['success','failure'].includes(status) && e2e != null,
               event_id: retest ? run.id : null, event_type: retest ? 'retest' : 'merge_request', sha: run.sha,
               start_ms: run.start_ms, end_ms: run.end_ms, e2e_ms: e2e, request_ms: null,
-              cancelled: run.status === 'cancelled', trigger: {url, start_ms: run.start_ms, end_ms: run.end_ms,
+              cancelled: (run.outcome ?? run.status) === 'cancelled', trigger: {url, start_ms: run.start_ms, end_ms: run.end_ms,
                 result: status === 'success' ? 'SUCCESS' : status === 'failure' ? 'FAILURE' : null},
               children, issues: reasons};
           });

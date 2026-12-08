@@ -88,14 +88,37 @@ test('uses actual engine build, unit test and integration task durations', () =>
 
 test('record maxima are independent across runs and absent times stay unknown', () => {
   const pr = {runs:[
-    {start_ms:100, end_ms:900, jobs:[{queue_ms:0},{queue_ms:200}]},
-    {start_ms:1000, end_ms:1300, jobs:[{queue_ms:450}]},
-    {start_ms:1400, end_ms:null, jobs:[{queue_ms:null}]},
-    {start_ms:1500, end_ms:1450, jobs:[{queue_ms:-40}]},
+    {status:'passed', start_ms:100, end_ms:900, jobs:[{queue_ms:0},{queue_ms:200}]},
+    {status:'failed', start_ms:1000, end_ms:1300, jobs:[{queue_ms:450}]},
+    {status:'pending', start_ms:1400, end_ms:null, jobs:[{queue_ms:null}]},
+    {status:'failed', start_ms:1500, end_ms:1450, jobs:[{queue_ms:-40}]},
   ]};
   const core = require('../web/core.js');
   assert.deepEqual(core.prRunMaxima(pr), {duration_ms:800,queue_ms:450});
   assert.deepEqual(core.prRunMaxima({runs:[]}), {duration_ms:null,queue_ms:null});
-  assert.deepEqual(core.prRunMaxima({runs:[{start_ms:50,end_ms:50,jobs:[{queue_ms:0}]}]}),
+  assert.deepEqual(core.prRunMaxima({runs:[{status:'passed',start_ms:50,end_ms:50,jobs:[{queue_ms:0}]}]}),
     {duration_ms:0,queue_ms:0});
+});
+
+test('PR 1876 uses the longest decided gate, excluding a longer cancelled run', () => {
+  const cancelled = {id:'65f5feb3ce4345b39ac2f319cd17ece0', number:227, status:'unassociated', outcome:'cancelled',
+    start_ms:1796645727000, end_ms:1796694236000, jobs:[{queue_ms:11000}]};
+  const earlier = {id:'0b71e1b7e4cb4a12b1bd5b7d9b0a4208', number:229, status:'unassociated', outcome:'passed',
+    start_ms:1796696435000, end_ms:1796697761000, jobs:[]};
+  const current = {id:'acd765b5bb514c8490a6ca71d00c1c02', number:232, status:'passed', outcome:'passed',
+    start_ms:1796701143000, end_ms:1796702870000, jobs:[{queue_ms:904000}]};
+  const pr = make(1876, 1796645694000, null, cancelled);
+  const payload = {
+    collected_at: '2026-12-08T10:32:45Z', window: {start_at: '2026-11-08T09:00:00Z', end_at: '2026-12-08T09:00:00Z'},
+    repositories: {'gitcode:openeuler/ubs-engine': {meta: {repository: pr.repository}, prs: [pr]}},
+  };
+  const core = require('../web/core.js');
+  assert.deepEqual(core.prRunMaxima(pr), {duration_ms:null,queue_ms:11000});
+  pr.runs.push(earlier);
+  assert.equal(core.prRunMaxima(pr).duration_ms, 1326000);
+  pr.runs.push(current, {id:'unverified', status:'unverified', outcome:'unverified', start_ms:1, end_ms:9999999, jobs:[]});
+  const row = actions.project(payload).snapshots['ubs-engine'].prs[0];
+  assert.deepEqual(core.prRunMaxima(row), {duration_ms:1727000,queue_ms:904000});
+  assert.equal(row.batches[0].cancelled, true);
+  assert.equal(row.batches[0].eligible, false);
 });

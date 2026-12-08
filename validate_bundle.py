@@ -117,6 +117,16 @@ def bundle_targets(web, index):
     return targets
 
 
+def valid_actions_snapshot(payload, index):
+    """Check the Actions snapshot identity, repository scope, and collection outcome."""
+    expected_repos = {'gitcode:' + entry['repository'] for entry in index['repositories']}
+    return (isinstance(payload, dict) and payload.get('project_id') == 'ubs'
+            and payload.get('collector') == 'gitcode-actions-v1'
+            and payload.get('errors') == []
+            and isinstance(payload.get('repositories'), dict)
+            and set(payload['repositories']) == expected_repos)
+
+
 def verify(root, new_version=False):
     """Return (fingerprint, digests, manifest_state, error_count).
 
@@ -150,16 +160,10 @@ def verify(root, new_version=False):
             fail(f'{path} is not valid JSON: {error}')
             errors += 1
             continue
-        if rel == 'ubs-actions.json':
-            expected_repos = {'gitcode:' + entry['repository'] for entry in index['repositories']}
-            if (not isinstance(payload, dict) or payload.get('project_id') != 'ubs'
-                    or payload.get('collector') != 'gitcode-actions-v1'
-                    or payload.get('errors') != []
-                    or not isinstance(payload.get('repositories'), dict)
-                    or set(payload['repositories']) != expected_repos):
-                fail(f'{path} is not a complete UBS Actions snapshot')
-                errors += 1
-                continue
+        if rel == 'ubs-actions.json' and not valid_actions_snapshot(payload, index):
+            fail(f'{path} is not a complete UBS Actions snapshot')
+            errors += 1
+            continue
         if expected is not None:
             repository = payload.get('meta', {}).get('repository') if isinstance(payload, dict) else None
             if repository != expected:

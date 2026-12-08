@@ -77,15 +77,19 @@ def normalize_run(raw, pr, revisions, cutoff_ms, *, required_jobs=()):
             job_start = job.get("start_time")
             job_end = job.get("end_time")
             observed = type(job_end) is int and 0 < job_end <= cutoff_ms
+            job_started = type(job_start) is int and 0 < job_start <= cutoff_ms
             job_status = job.get("status") if observed else "PENDING"
             identity = (job["id"], job.get("exec_id"))
             jobs[identity] = {
                 "id": job["id"],
                 "execution_id": job.get("exec_id"),
                 "name": job["identifier"],
+                "display_name": job.get("name") or job["identifier"],
                 "status": job_status,
+                "start_ms": job_start if job_started else None,
+                "end_ms": job_end if observed else None,
                 "queue_ms": elapsed(job.get("apply_time"), job_start)
-                if type(job_start) is int and job_start <= cutoff_ms else None,
+                if job_started else None,
                 "duration_ms": elapsed(job_start, job_end) if observed else None,
             }
             if (job_status == "FAILED" and not job.get("continue_on_error")
@@ -126,7 +130,7 @@ def normalize_run(raw, pr, revisions, cutoff_ms, *, required_jobs=()):
     return {
         "id": raw["workflow_run_id"], "sha": revision_sha,
         "reported_sha": sha, "workflow": raw["file_path"], "event": raw["event"],
-        "attempt": raw.get("attempt"), "status": status, "feedback_ms": feedback,
+        "attempt": raw.get("attempt"), "number": raw.get("run_number"), "status": status, "feedback_ms": feedback,
         "start_ms": started, "end_ms": ended if type(ended) is int and ended <= cutoff_ms else None,
         "jobs": list(jobs.values()),
     }
@@ -257,6 +261,9 @@ def collect_repository(client, repository, config, start, cutoff):
             "number": number, "title": pr["title"], "state": pr["state"],
             "repository": repository, "base_branch": pr["base"]["ref"],
             "created_ms": ms(pr["created_at"]), "url": f"https://gitcode.com/{repository}/pull/{number}",
+            "author": (pr.get("user") or {}).get("login"),
+            "head_sha": (pr.get("head") or {}).get("sha"),
+            "merged_ms": ms(pr.get("merged_at")), "closed_ms": ms(pr.get("closed_at")),
             "feedback": feedback, "runs": normalized,
         })
 

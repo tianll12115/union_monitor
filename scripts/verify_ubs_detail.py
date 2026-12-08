@@ -313,8 +313,8 @@ APP_CONTRACTS = [
      "mode==='no-representative'?'无代表 · 最近批次':"
      "b.eligible?'有效批次':'未纳入 E2E 统计'"),
     ('batch_context_range',
-     '请求：${date(b.request_ms)} → 全批结束：${date(b.end_ms)}'),
-    ('batch_e2e_minute', 'E2E ${minute(b.e2e_ms)} min'),
+     "：${date(b.run_id?b.start_ms:b.request_ms)} → 结束：${date(b.end_ms)}"),
+    ('batch_e2e_minute', "${b.run_id?'运行':'E2E'} ${minute(b.e2e_ms)} min"),
     ('timeline_heads',
      '<span style="text-align:right">排队 min</span>'
      '<span style="text-align:right">执行 min</span>'
@@ -371,7 +371,7 @@ APP_CONTRACTS = [
      "currentRepository!==detailRepo))closeDetailContext();"),
     ('max_e2e_fn',
      "function maxE2E(prs){const p=Metrics.sortPRs(prs,'e2e')[0],"
-     'm=p&&Metrics.metrics(p.batches);return {p,m};}'),
+     'm=p&&Metrics.prMetrics(p);return {p,m};}'),
 ]
 
 

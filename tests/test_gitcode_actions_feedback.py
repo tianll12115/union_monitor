@@ -39,7 +39,7 @@ class RunTests(unittest.TestCase):
             "pull_request_id": "42", "head_sha": "a" * 40, "status": "FAILED",
             "start_time": 1000, "end_time": 1900, "attempt": 2,
             "stages": [{"jobs": [
-                {"id": "build", "identifier": "build", "status": "FAILED",
+                {"id": "build", "identifier": "build", "name": "Build_x86-64", "status": "FAILED",
                  "apply_time": 1100, "start_time": 1200, "end_time": 1500},
                 {"id": "test", "identifier": "test", "status": "IGNORED",
                  "apply_time": None, "start_time": None, "end_time": 1600},
@@ -48,6 +48,8 @@ class RunTests(unittest.TestCase):
         run = normalize_run(raw, {"number": 42, "head": {"sha": "a" * 40}}, [], 2000)
         self.assertEqual((run["status"], run["feedback_ms"], run["attempt"]), ("failed", 1500, 2))
         self.assertEqual(run["jobs"][0]["queue_ms"], 100)
+        self.assertEqual(run["jobs"][0]["display_name"], "Build_x86-64")
+        self.assertEqual((run["jobs"][0]["start_ms"], run["jobs"][0]["end_ms"]), (1200, 1500))
         self.assertIsNone(run["jobs"][1]["queue_ms"])
 
     def test_unlinked_revision_and_after_cutoff_do_not_become_feedback(self):

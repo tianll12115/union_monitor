@@ -30,21 +30,26 @@ test('shows Actions feedback, filters repositories, exports evidence and retains
     ? route.fulfill({status: 503, body: 'unavailable'})
     : route.fulfill({json: payload}));
   await page.goto('./#projects/ubs/overview');
-  const actions = page.locator('#ubs-actions-view');
-  await expect(actions.getByRole('heading', {name: '首次门禁反馈 P90'})).toBeVisible();
-  await expect(actions.getByRole('link', {name: /#42/})).toHaveAttribute('href',
-    'https://gitcode.com/openeuler/ubs-engine/pull/42');
-  await actions.locator('summary').filter({hasText: 'Actions 运行'}).first().click();
-  await expect(actions.getByText('run-a', {exact: false}).first()).toBeVisible();
-  await actions.locator('select').selectOption('openeuler/ubs-virt');
-  await expect(actions.getByRole('link', {name: /#11/})).toBeVisible();
-  await expect(actions.getByRole('link', {name: /#42/})).toHaveCount(0);
+  await expect(page.locator('#ubs-view')).toBeVisible();
+  await expect(page.locator('#repositoryKpis')).toContainText('首次门禁反馈');
+  await expect(page.locator('#repositoryRows')).toContainText('ubs-engine');
+  await page.locator('#repositoryRows').getByRole('link', {name: /ubs-virt/}).click();
+  await expect(page.locator('#ubs-repo-view')).toBeVisible();
+  await expect(page.locator('#trendTitle')).toHaveText('首次门禁反馈趋势');
+  await expect(page.locator('#trend svg')).toBeVisible();
+  await expect(page.locator('#taskChart')).toBeVisible();
+  await expect(page.locator('#prRows')).toContainText('#11');
+  await expect(page.locator('#prRows')).not.toContainText('#42');
+  await page.locator('#prRows').getByRole('button', {name: /#11/}).click();
+  await expect(page.getByRole('link', {name: /查看 Actions 运行/})).toHaveAttribute('href',
+    'https://api.gitcode.com/api/v8/repos/openeuler/ubs-virt/actions/runs/run-a');
+  await page.keyboard.press('Escape');
   const download = page.waitForEvent('download');
-  await actions.getByRole('button', {name: '导出 CSV'}).click();
-  expect((await download).suggestedFilename()).toBe('ubs-actions-feedback.csv');
+  await page.locator('#export').click();
+  expect((await download).suggestedFilename()).toBe('ubs-virt-pr-summary.csv');
   error = true;
   allowError(page, entry => entry.url?.includes('/data/ubs-actions.json'));
   await page.locator('#reload').click();
-  await expect(page.locator('#notice')).toContainText('上一次有效的 Actions 快照');
-  await expect(actions.getByRole('link', {name: /#11/})).toBeVisible();
+  await expect(page.locator('#loading')).toContainText('当前仍显示');
+  await expect(page.locator('#prRows')).toContainText('#11');
 });

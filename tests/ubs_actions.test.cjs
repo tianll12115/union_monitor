@@ -64,3 +64,24 @@ test('keeps unresolved Actions runs visible without inventing timing or PR feedb
   assert.equal(batch.children[0].total_ms, null);
   assert.match(batch.issues[0], /未核实/);
 });
+
+test('uses actual engine build, unit test and integration task durations', () => {
+  const run = {id: 'engine-run', sha: 'abcdef', status: 'failed', event: 'MR', jobs: [
+    {id: '1', name: 'CI_2', display_name: 'Build_process_mem_compile', status: 'COMPLETED', duration_ms: 20, queue_ms: 3},
+    {id: '2', name: 'CI_4', display_name: 'Build_ubs_engine_compile', status: 'COMPLETED', duration_ms: 40, queue_ms: 2},
+    {id: '3', name: 'CI_3', display_name: 'UT_process_mem_ut', status: 'FAILED', duration_ms: 15, queue_ms: null},
+    {id: 'parent', name: 'CI', display_name: 'Build and UT', status: 'FAILED', duration_ms: 300, queue_ms: 2},
+    {id: '4', name: 'CI_1', display_name: 'ubs_engine_it', status: 'FAILED', duration_ms: 90, queue_ms: 1},
+  ]};
+  const pr = make(9, 100, 300, run);
+  const data = {collected_at: '2026-12-07T09:00:00Z',
+    window: {start_at: '2026-11-07T08:00:00Z', end_at: '2026-12-07T08:00:00Z'},
+    repositories: {'gitcode:openeuler/ubs-engine': {meta: {repository: pr.repository}, prs: [pr]}}};
+  const projected = actions.project(data).snapshots['ubs-engine'].prs[0];
+  const core = require('../web/core.js');
+  const m = core.prMetrics(projected);
+  assert.equal(m.build.duration_ms, 40);
+  assert.equal(m.ut.total_ms, null);
+  assert.equal(m.it.total_ms, 91);
+  assert.equal(core.aggregate([projected], ['build','ut','it']).it.total.n, 1);
+});

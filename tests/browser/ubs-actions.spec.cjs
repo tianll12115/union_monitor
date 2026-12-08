@@ -14,7 +14,7 @@ test('shows Actions feedback, filters repositories, exports evidence and retains
         feedback: {feedback_ms: latency, feedback_status: 'failed', feedback_run_id: 'run-a',
           pass_ms: null, rerun: false},
         runs: [{id: 'run-a', workflow: 'gate.yml', event: 'MR', status: 'failed',
-          jobs: [{id: 'job-1', name: 'Compile', status: 'FAILED', queue_ms: 100, duration_ms: 200}]}]}],
+          sha: 'abcdef', jobs: [{id: 'job-1', name: slug === 'ubs-engine' ? 'Build_ubs_engine_compile' : 'Compile', status: 'FAILED', queue_ms: 100, duration_ms: 200}]}]}],
     };
   }
   const payload = {project_id: 'ubs', collector: 'gitcode-actions-v1', collected_at: end.toISOString(),
@@ -33,6 +33,10 @@ test('shows Actions feedback, filters repositories, exports evidence and retains
   await expect(page.locator('#ubs-view')).toBeVisible();
   await expect(page.locator('#repositoryKpis')).toContainText('首次门禁反馈');
   await expect(page.locator('#repositoryRows')).toContainText('ubs-engine');
+  await page.locator('#repositoryRows').getByRole('link', {name: /ubs-engine/}).click();
+  await expect(page.locator('#recordHead')).toContainText('集成测试');
+  await expect(page.locator('#taskChart .task-bar').first()).toContainText('n=1');
+  await page.locator('#backRepositories').click();
   await page.locator('#repositoryRows').getByRole('link', {name: /ubs-virt/}).click();
   await expect(page.locator('#ubs-repo-view')).toBeVisible();
   await expect(page.locator('#trendTitle')).toHaveText('首次门禁反馈趋势');

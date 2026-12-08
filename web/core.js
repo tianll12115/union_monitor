@@ -47,10 +47,18 @@
   function prMetrics(pr){
     if(!pr.feedback)return metrics(pr.batches);
     const run=pr.batches.find(batch=>batch.run_id===pr.feedback.feedback_run_id)||null;
-    return {...metrics(pr.batches,run),e2e_ms:pr.feedback.feedback_ms};
+    const result={...metrics(pr.batches,run),e2e_ms:pr.feedback.feedback_ms};
+    for(const kind of ['build','ut','it']){
+      const jobs=(run?.children||[]).filter(job=>job.group===kind&&job.association_valid&&
+        ['SUCCESS','FAILURE'].includes(job.result)&&Number.isFinite(job.duration_ms));
+      const job=jobs.sort((a,b)=>b.duration_ms-a.duration_ms||a.url.localeCompare(b.url))[0];
+      result[kind]={url:job?.url??null,queue_ms:job?.queue_ms??null,
+        duration_ms:job?.duration_ms??null,total_ms:job?.total_ms??null};
+    }
+    return result;
   }
   function sortPRs(prs,order='e2e',cutoffMs=null){const value=prMetrics;return [...prs].sort((a,b)=>{if(order==='batches'){const d=b.batches.length-a.batches.length;if(d)return d;const s=numDesc(submissionValue(a,cutoffMs),submissionValue(b,cutoffMs));if(s)return s;return prIdentityTie(a,b);}if(order==='submitted'||order==='created'){const s=numDesc(submissionValue(a,cutoffMs),submissionValue(b,cutoffMs));if(s)return s;return prIdentityTie(a,b);}const e=numDesc(value(a).e2e_ms,value(b).e2e_ms);if(e)return e;const s=numDesc(submissionValue(a,cutoffMs),submissionValue(b,cutoffMs));if(s)return s;return prIdentityTie(a,b);});}
-  function aggregate(prs){const values=prs.map(prMetrics),out={e2e:stats(values.map(v=>v.e2e_ms))};for(const k of ['x86','arm','dt']){out[k]={};for(const f of ['queue','duration','total'])out[k][f]=stats(values.map(v=>v[k][f+'_ms']));}return out;}
+  function aggregate(prs,kinds=['x86','arm','dt']){const values=prs.map(prMetrics),out={e2e:stats(values.map(v=>v.e2e_ms))};for(const k of kinds){out[k]={};for(const f of ['queue','duration','total'])out[k][f]=stats(values.map(v=>v[k]?.[f+'_ms']));}return out;}
   function filterPRs(prs,{state='',quality='',trigger=''}={}){return prs.filter(p=>!trigger||triggerCounts(p)[trigger]>0).filter(p=>!state||p.state===state).filter(p=>!quality||(quality==='complete'?p.batches.length>0&&p.batches.every(b=>b.eligible)&&!(p.issues||[]).length:!p.batches.length||(p.issues||[]).length||p.batches.some(b=>!b.eligible)));}
   function searchPRs(prs,query=''){const q=String(query||'').toLowerCase().trim();return q?prs.filter(p=>[p.number,p.title,p.author,...p.batches.map(b=>b.sha||'')].join(' ').toLowerCase().includes(q)):prs.slice();}
   function repositoryRows(index,snapshots,state=''){return index.repositories.map(entry=>{const snapshot=snapshots[entry.name];const current=!!snapshot&&snapshot.meta.start_ms===index.start_ms&&snapshot.meta.end_ms===index.end_ms;const included=current&&['success','partial'].includes(entry.status);const prs=included?filterPRs(snapshot.prs,{state}):[];return {...entry,current,included,prs,metrics:aggregate(prs),counts:Object.fromEntries(['open','merged','closed'].map(k=>[k,prs.filter(p=>p.state===k).length]))};});}

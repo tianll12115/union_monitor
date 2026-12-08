@@ -7,8 +7,8 @@
      Kept separate from stats() so the frozen cross-repo aggregate contract
      (validate_multi / verify_ubs_semantics) is unchanged. */
   function statsWithP50(values){const a=values.filter(x=>typeof x==='number'&&Number.isFinite(x)&&x>=0).sort((a,b)=>a-b);if(!a.length)return {n:0,mean:null,p50:null,p90:null};const qnt=pos=>{const p=(a.length-1)*pos,l=Math.floor(p),h=Math.ceil(p);return l===h?a[l]:a[l]+(a[h]-a[l])*(p-l)};return {n:a.length,mean:a.reduce((a,b)=>a+b,0)/a.length,p50:qnt(.5),p90:qnt(.9)};}
-  function metrics(batches){
-    const b=batches.filter(b=>b.eligible&&Number.isFinite(b.e2e_ms)&&b.e2e_ms>=0).sort((a,b)=>b.e2e_ms-a.e2e_ms||Number(b.number)-Number(a.number)||(a.url<b.url?1:a.url>b.url?-1:0))[0];
+  function metrics(batches, selected){
+    const b=selected===undefined?batches.filter(b=>b.eligible&&Number.isFinite(b.e2e_ms)&&b.e2e_ms>=0).sort((a,b)=>b.e2e_ms-a.e2e_ms||Number(b.number)-Number(a.number)||(a.url<b.url?1:a.url>b.url?-1:0))[0]:selected;
     const out={representative_batch_url:b?.url??null,representative_batch_number:b?.number??null,e2e_ms:b?.e2e_ms??null};
     for(const k of ['x86','arm','dt']){const tasks=new Map((b?.children||[]).filter(j=>j.kind===k&&j.association_valid&&!j.building&&['SUCCESS','FAILURE','UNSTABLE'].includes(j.result)).map(j=>[j.url,j]));const j=tasks.size===1?[...tasks.values()][0]:{};out[k]={url:j.url??null};for(const f of ['queue','duration','total'])out[k][f+'_ms']=j[f+'_ms']??null;}return out;
   }
@@ -44,8 +44,13 @@
   }
   function numDesc(a,b){const an=(typeof a==='number'&&Number.isFinite(a))?a:null,bn=(typeof b==='number'&&Number.isFinite(b))?b:null;if(an==null&&bn==null)return 0;if(an==null)return 1;if(bn==null)return -1;return bn-an;}
   function prIdentityTie(a,b){const na=a.number==null?null:Number(a.number),nb=b.number==null?null:Number(b.number),d=(nb==null?-Infinity:nb)-(na==null?-Infinity:na);if(d)return d;const ra=String(a.repository||''),rb=String(b.repository||'');if(ra!==rb)return ra<rb?-1:1;const ua=String(a.url||''),ub=String(b.url||'');return ua<ub?-1:ua>ub?1:0;}
-  function sortPRs(prs,order='e2e',cutoffMs=null){const value=p=>metrics(p.batches);return [...prs].sort((a,b)=>{if(order==='batches'){const d=b.batches.length-a.batches.length;if(d)return d;const s=numDesc(submissionValue(a,cutoffMs),submissionValue(b,cutoffMs));if(s)return s;return prIdentityTie(a,b);}if(order==='submitted'||order==='created'){const s=numDesc(submissionValue(a,cutoffMs),submissionValue(b,cutoffMs));if(s)return s;return prIdentityTie(a,b);}const e=numDesc(value(a).e2e_ms,value(b).e2e_ms);if(e)return e;const s=numDesc(submissionValue(a,cutoffMs),submissionValue(b,cutoffMs));if(s)return s;return prIdentityTie(a,b);});}
-  function aggregate(prs){const values=prs.map(p=>metrics(p.batches)),out={e2e:stats(values.map(v=>v.e2e_ms))};for(const k of ['x86','arm','dt']){out[k]={};for(const f of ['queue','duration','total'])out[k][f]=stats(values.map(v=>v[k][f+'_ms']));}return out;}
+  function prMetrics(pr){
+    if(!pr.feedback)return metrics(pr.batches);
+    const run=pr.batches.find(batch=>batch.run_id===pr.feedback.feedback_run_id)||null;
+    return {...metrics(pr.batches,run),e2e_ms:pr.feedback.feedback_ms};
+  }
+  function sortPRs(prs,order='e2e',cutoffMs=null){const value=prMetrics;return [...prs].sort((a,b)=>{if(order==='batches'){const d=b.batches.length-a.batches.length;if(d)return d;const s=numDesc(submissionValue(a,cutoffMs),submissionValue(b,cutoffMs));if(s)return s;return prIdentityTie(a,b);}if(order==='submitted'||order==='created'){const s=numDesc(submissionValue(a,cutoffMs),submissionValue(b,cutoffMs));if(s)return s;return prIdentityTie(a,b);}const e=numDesc(value(a).e2e_ms,value(b).e2e_ms);if(e)return e;const s=numDesc(submissionValue(a,cutoffMs),submissionValue(b,cutoffMs));if(s)return s;return prIdentityTie(a,b);});}
+  function aggregate(prs){const values=prs.map(prMetrics),out={e2e:stats(values.map(v=>v.e2e_ms))};for(const k of ['x86','arm','dt']){out[k]={};for(const f of ['queue','duration','total'])out[k][f]=stats(values.map(v=>v[k][f+'_ms']));}return out;}
   function filterPRs(prs,{state='',quality='',trigger=''}={}){return prs.filter(p=>!trigger||triggerCounts(p)[trigger]>0).filter(p=>!state||p.state===state).filter(p=>!quality||(quality==='complete'?p.batches.length>0&&p.batches.every(b=>b.eligible)&&!(p.issues||[]).length:!p.batches.length||(p.issues||[]).length||p.batches.some(b=>!b.eligible)));}
   function searchPRs(prs,query=''){const q=String(query||'').toLowerCase().trim();return q?prs.filter(p=>[p.number,p.title,p.author,...p.batches.map(b=>b.sha||'')].join(' ').toLowerCase().includes(q)):prs.slice();}
   function repositoryRows(index,snapshots,state=''){return index.repositories.map(entry=>{const snapshot=snapshots[entry.name];const current=!!snapshot&&snapshot.meta.start_ms===index.start_ms&&snapshot.meta.end_ms===index.end_ms;const included=current&&['success','partial'].includes(entry.status);const prs=included?filterPRs(snapshot.prs,{state}):[];return {...entry,current,included,prs,metrics:aggregate(prs),counts:Object.fromEntries(['open','merged','closed'].map(k=>[k,prs.filter(p=>p.state===k).length]))};});}
@@ -81,5 +86,5 @@
     return {mode:'download',name,...(metadata?{metadata}:{})};
   }
   function createReloadGate(){let gen=0;return{begin(){return ++gen;},isCurrent(g){return g===gen;}};}
-  const api={triggerCounts,failedWait,detailGroups,stats,statsWithP50,metrics,submissionValue,submissionDetail,sortPRs,aggregate,filterPRs,searchPRs,repositoryRows,csv,exportMetadata,exportSummary,saveCsv,createReloadGate};if(typeof module!=='undefined')module.exports=api;else root.Metrics=api;
+  const api={triggerCounts,failedWait,detailGroups,stats,statsWithP50,metrics,prMetrics,submissionValue,submissionDetail,sortPRs,aggregate,filterPRs,searchPRs,repositoryRows,csv,exportMetadata,exportSummary,saveCsv,createReloadGate};if(typeof module!=='undefined')module.exports=api;else root.Metrics=api;
 })(typeof window!=='undefined'?window:globalThis);

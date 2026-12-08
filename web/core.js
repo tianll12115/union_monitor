@@ -57,7 +57,22 @@
     }
     return result;
   }
-  function sortPRs(prs,order='e2e',cutoffMs=null){const value=prMetrics;return [...prs].sort((a,b)=>{if(order==='batches'){const d=b.batches.length-a.batches.length;if(d)return d;const s=numDesc(submissionValue(a,cutoffMs),submissionValue(b,cutoffMs));if(s)return s;return prIdentityTie(a,b);}if(order==='submitted'||order==='created'){const s=numDesc(submissionValue(a,cutoffMs),submissionValue(b,cutoffMs));if(s)return s;return prIdentityTie(a,b);}const e=numDesc(value(a).e2e_ms,value(b).e2e_ms);if(e)return e;const s=numDesc(submissionValue(a,cutoffMs),submissionValue(b,cutoffMs));if(s)return s;return prIdentityTie(a,b);});}
+  function prRunMaxima(pr){
+    let duration_ms=null, queue_ms=null;
+    for(const run of pr.runs||[]){
+      if(Number.isFinite(run.start_ms)&&Number.isFinite(run.end_ms)&&run.end_ms>=run.start_ms){
+        const span=run.end_ms-run.start_ms;
+        duration_ms=duration_ms===null?span:Math.max(duration_ms,span);
+      }
+      for(const job of run.jobs||[]){
+        if(Number.isFinite(job.queue_ms)&&job.queue_ms>=0){
+          queue_ms=queue_ms===null?job.queue_ms:Math.max(queue_ms,job.queue_ms);
+        }
+      }
+    }
+    return {duration_ms,queue_ms};
+  }
+  function sortPRs(prs,order='e2e',cutoffMs=null,value=prMetrics){return [...prs].sort((a,b)=>{if(order==='batches'){const d=b.batches.length-a.batches.length;if(d)return d;const s=numDesc(submissionValue(a,cutoffMs),submissionValue(b,cutoffMs));if(s)return s;return prIdentityTie(a,b);}if(order==='submitted'||order==='created'){const s=numDesc(submissionValue(a,cutoffMs),submissionValue(b,cutoffMs));if(s)return s;return prIdentityTie(a,b);}const e=numDesc(value(a).e2e_ms,value(b).e2e_ms);if(e)return e;const s=numDesc(submissionValue(a,cutoffMs),submissionValue(b,cutoffMs));if(s)return s;return prIdentityTie(a,b);});}
   function aggregate(prs,kinds=['x86','arm','dt']){const values=prs.map(prMetrics),out={e2e:stats(values.map(v=>v.e2e_ms))};for(const k of kinds){out[k]={};for(const f of ['queue','duration','total'])out[k][f]=stats(values.map(v=>v[k]?.[f+'_ms']));}return out;}
   function filterPRs(prs,{state='',quality='',trigger=''}={}){return prs.filter(p=>!trigger||triggerCounts(p)[trigger]>0).filter(p=>!state||p.state===state).filter(p=>!quality||(quality==='complete'?p.batches.length>0&&p.batches.every(b=>b.eligible)&&!(p.issues||[]).length:!p.batches.length||(p.issues||[]).length||p.batches.some(b=>!b.eligible)));}
   function searchPRs(prs,query=''){const q=String(query||'').toLowerCase().trim();return q?prs.filter(p=>[p.number,p.title,p.author,...p.batches.map(b=>b.sha||'')].join(' ').toLowerCase().includes(q)):prs.slice();}
@@ -94,5 +109,5 @@
     return {mode:'download',name,...(metadata?{metadata}:{})};
   }
   function createReloadGate(){let gen=0;return{begin(){return ++gen;},isCurrent(g){return g===gen;}};}
-  const api={triggerCounts,failedWait,detailGroups,stats,statsWithP50,metrics,prMetrics,submissionValue,submissionDetail,sortPRs,aggregate,filterPRs,searchPRs,repositoryRows,csv,exportMetadata,exportSummary,saveCsv,createReloadGate};if(typeof module!=='undefined')module.exports=api;else root.Metrics=api;
+  const api={triggerCounts,failedWait,detailGroups,stats,statsWithP50,metrics,prMetrics,prRunMaxima,submissionValue,submissionDetail,sortPRs,aggregate,filterPRs,searchPRs,repositoryRows,csv,exportMetadata,exportSummary,saveCsv,createReloadGate};if(typeof module!=='undefined')module.exports=api;else root.Metrics=api;
 })(typeof window!=='undefined'?window:globalThis);

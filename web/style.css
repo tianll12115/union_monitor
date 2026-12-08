@@ -411,6 +411,12 @@ td.num,th.num{text-align:right}
 .pr-table td{padding:var(--sp-3);border-bottom:1px solid var(--line);vertical-align:middle}
 .pr-table td:first-child,.pr-table th:first-child{position:sticky;left:0;background:var(--surface)}
 .pr-table th:first-child{background:var(--surface-sunken);z-index:1}
+#prs .pr-table:has([data-run-max]){min-width:920px}
+#prs .pr-table:has([data-run-max]) th:first-child,
+#prs .pr-table:has([data-run-max]) td:first-child{padding-left:var(--sp-5);width:28%}
+#prs .pr-table:has([data-run-max]) th:nth-child(5),
+#prs .pr-table:has([data-run-max]) th:nth-child(6){width:13%}
+#prs .pr-table:has([data-run-max]) .num{text-align:right;font-variant-numeric:tabular-nums}
 .pr-table tbody tr{cursor:pointer;transition:background-color var(--motion-feedback) var(--motion-ease)}
 .pr-table tbody tr:hover,.pr-table tbody tr:hover td:first-child{background:var(--surface-hover)}
 .pr-title{color:var(--ink);line-height:1.6;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;max-width:100%;background:none;border:0;padding:0;font-size:14px}

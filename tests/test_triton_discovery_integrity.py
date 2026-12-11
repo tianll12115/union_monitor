@@ -108,6 +108,35 @@ class DiscoveryIntegrityTests(unittest.TestCase):
 
         self.assertEqual(len(interval_runs(API(), at, at + dashboard.timedelta(seconds=1), "pull_request")), 2)
 
+    def test_parallel_partitions_observe_the_same_seconds_in_the_same_output_order(self):
+        from collections import Counter
+        from threading import Barrier
+        from triton.discovery import interval_runs
+
+        at = dashboard.dt("2026-11-10T00:00:00Z")
+
+        class API:
+            def __init__(self, gate=None):
+                self.requests = []
+                self.gate = gate
+
+            def get(self, path):
+                self.requests.append(path)
+                query = parse_qs(urlsplit(path).query)
+                start, end = map(dashboard.dt, query["created"][0].split(".."))
+                if start < end:
+                    return {"total_count": 1000}, {}
+                if self.gate and query["per_page"] == ["1"]:
+                    self.gate.wait()
+                return {"total_count": 1, "workflow_runs": [{"id": int(start.timestamp())}]}, {}
+
+        end = at + dashboard.timedelta(seconds=3)
+        serial = API()
+        parallel = API(Barrier(4, timeout=5))
+        self.assertEqual(interval_runs(serial, at, end),
+                         interval_runs(parallel, at, end, parallelism=4))
+        self.assertEqual(Counter(serial.requests), Counter(parallel.requests))
+
     def test_empty_or_invalid_pages_are_rejected(self):
         from triton.discovery import interval_runs
         at = dashboard.dt("2026-11-10T00:00:00Z")

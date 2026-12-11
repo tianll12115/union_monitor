@@ -83,6 +83,28 @@ class CollectionTests(unittest.TestCase):
 
         self.assertEqual(list(action_pages(Client(), "https://example.test/runs")), [])
 
+    def test_paginated_actions_requires_a_stable_nonnegative_total(self):
+        from unittest.mock import Mock
+        from monitor.adapters.gitcode_actions import action_pages
+
+        client = Mock()
+        rows = [{"workflow_run_id": number} for number in range(3)]
+        client.get.side_effect = [
+            {"total_count": 2, "workflow_runs": rows[:1]},
+            {"total_count": 3, "workflow_runs": rows[1:]},
+        ]
+        with self.assertRaisesRegex(ValueError, "changing total_count"):
+            list(action_pages(client, "https://example.test/runs"))
+        client.get.side_effect = None
+        for invalid in (False, -1, "0"):
+            with self.subTest(total=invalid):
+                client.get.return_value = {"total_count": invalid, "workflow_runs": []}
+                with self.assertRaisesRegex(ValueError, "invalid"):
+                    list(action_pages(client, "https://example.test/runs"))
+        client.get.return_value = {"total_count": 0, "workflow_runs": {}}
+        with self.assertRaisesRegex(ValueError, "no usable workflow_runs array"):
+            list(action_pages(client, "https://example.test/runs"))
+
     def test_repository_scope_includes_pr_without_a_run(self):
         from monitor.adapters.gitcode_actions import collect_repository
         pr = {"number": 7, "created_at": "2026-12-01T00:00:00Z",
@@ -144,6 +166,51 @@ class CollectionTests(unittest.TestCase):
         })
         self.assertEqual([run["event"] for run in first["runs"]], ["MR", "Note"])
         self.assertEqual(without_run["runs"], [])
+
+    def test_parallel_pr_reads_keep_snapshot_and_request_counts_identical(self):
+        from collections import Counter
+        from threading import Barrier, Lock
+        from monitor.adapters.gitcode_actions import collect_repository
+
+        date = "2026-12-01T00:00:00Z"
+        sha = "a" * 40
+        pulls = {n: dict(number=n, created_at=date, base={"ref": "master"},
+                         head={"sha": sha}, title=f"PR {n}", state="open") for n in range(1, 7)}
+        runs = {str(n): dict(workflow_run_id=str(n), pull_request_id=str(n), head_sha=sha,
+                             file_path="gate", event="MR", status="COMPLETED",
+                             start_time=1796083201000, end_time=1796083202000) for n in range(1, 6)}
+
+        class Client:
+            def __init__(self, barrier=None):
+                self.barrier = barrier
+                self.calls = Counter()
+                self.lock = Lock()
+
+            def pages(self, path, params=None):
+                self.calls[path] += 1
+                return list(reversed(pulls.values()))
+
+            def get(self, url, mutable):
+                with self.lock:
+                    self.calls[url] += 1
+                if "?" in url:
+                    return {"total_count": len(runs), "workflow_runs": list(runs.values())}
+                _, number = url.rsplit("/", 1)
+                if "/pulls/" in url:
+                    if self.barrier is not None and int(number) <= 4:
+                        self.barrier.wait(timeout=5)
+                    return pulls[int(number)]
+                return runs[number]
+
+        config = {"effective_at": "2026-11-27T00:00:00Z",
+                  "target_branches": ["master"], "workflow_paths": ["gate"]}
+        options = ("openeuler/ubs-engine", config, "2026-11-01T00:00:00Z", "2026-12-03T00:00:00Z")
+        serial = Client()
+        parallel = Client(Barrier(4))
+        snapshot = collect_repository(parallel, *options, workers=4)
+        self.assertEqual(snapshot, collect_repository(serial, *options))
+        self.assertEqual(parallel.calls, serial.calls)
+        self.assertEqual([pr["number"] for pr in snapshot["prs"]], list(range(1, 7)))
 
     def test_all_catalog_ubs_repositories_have_candidate_gate_config(self):
         import json
@@ -225,6 +292,36 @@ class CollectionTests(unittest.TestCase):
         ], ["gate"])
         self.assertIsNone(result["feedback_ms"])
         self.assertEqual(result["pass_ms"], 100)
+
+    def test_default_adapter_uses_bounded_workers_and_propagates_collection_failure(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from monitor.adapters.gitcode_actions import collect
+        from monitor.context import RunContext
+
+        context = RunContext(run_id="test", code_sha="abc", cutoff_at="2026-12-03T00:00:00Z")
+        project = {
+            "project_id": "ubs", "collector": "gitcode-actions-v1",
+            "window": {"time_basis": "pr_created_at", "hours": 720},
+            "repositories": [{"repository_id": "gitcode:openeuler/ubs-engine",
+                              "target_branches": ["master"]}],
+        }
+        snapshot = {"meta": {
+            "repository": "openeuler/ubs-engine", "profile": "ubs-actions-first-feedback-v1",
+            "expected_prs": 0, "collected_prs": 0, "start_ms": 1793664000000,
+            "end_ms": 1796256000000,
+        }, "prs": []}
+        with TemporaryDirectory() as work, patch(
+            "monitor.adapters.gitcode_actions.collect_repository", return_value=snapshot,
+        ) as read:
+            result = collect(project, context, work, now=lambda: "2026-12-03T00:01:00Z")
+            self.assertEqual(result["collection_status"], "success")
+            self.assertEqual(read.call_args.kwargs["workers"], 4)
+            self.assertEqual(result["collected_at"], "2026-12-03T00:01:00Z")
+            read.side_effect = ValueError("Actions list/detail mismatch")
+            result = collect(project, context, work)
+            self.assertEqual(result["collection_status"], "failed")
+            self.assertIn("Actions list/detail mismatch", result["error"])
 
     def test_publisher_uses_actual_start_for_every_workflow_trigger(self):
         from contextlib import redirect_stdout
@@ -332,6 +429,24 @@ class CollectionTests(unittest.TestCase):
         ]
         parsed = revision_evidence(pr, logs, {historic, ambiguous_a, ambiguous_b}, 1796084000000)
         self.assertEqual({entry['sha'] for entry in parsed}, {historic, virtual})
+
+    def test_revision_prefix_lookup_keeps_full_shas_and_excludes_unproven_events(self):
+        from monitor.adapters.gitcode_actions import revision_evidence
+
+        date = "2026-12-01T00:10:00Z"
+        pr = {"number": 7, "created_at": "2026-12-01T00:00:00Z"}
+        unique = "1234567" + "a" * 33
+        unlisted_full = "b" * 40
+        conflict = "e" * 40
+        logs = [dict(id=i, action="commit", created_at=date,
+                     content=f"added 1 commit<ul><li>{sha} - push</li></ul>")
+                for i, sha in enumerate(("1234567", "fffffff", unlisted_full, conflict))]
+        logs += [dict(logs[0], created_at=None), dict(logs[0], created_at="2026-12-02T00:00:00Z")]
+        candidates = [unique, unique, conflict + "c"]
+        self.assertEqual(revision_evidence(pr, logs, candidates, 1796084000000), [
+            {"sha": unique, "time_ms": 1796083800000},
+            {"sha": unlisted_full, "time_ms": 1796083800000},
+        ])
 
     def test_workflow_complete_without_all_required_checks_has_no_pass(self):
         from monitor.adapters.gitcode_actions import normalize_run

@@ -2,9 +2,9 @@ name: Published dashboard health
 
 on:
   schedule:
-    # Read-only check after each current production increment's grace period.
-    - cron: '45 1,5,9,11,13 * * *'
-    # Daily UBS build: 07:30 + 180 min timeout + 15 min publication allowance.
+    # Read-only checks after Triton refresh grace, with the 08:00 slot covered at 11:00.
+    - cron: '45 5,9,13,17,21 * * *'
+    # 11:00 checks both the 08:00 Triton refresh and the 07:30 UBS build.
     - cron: '0 3 * * *'
   workflow_dispatch:
 

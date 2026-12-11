@@ -67,7 +67,11 @@
   const fmtDate = stamp => dateFormatter.format(new Date(stamp));
   /* TS28-001 AC1 / section 4.2: source times keep the date and seconds in
      Shanghai time; a >24h or cross-day span is never shortened. */
-  const fmtStamp = stamp => (stamp == null || !Number.isFinite(+new Date(stamp))) ? '未知' : new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(new Date(stamp));
+  const timestampFormatter = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+  const fmtStamp = stamp => {
+    const date = new Date(stamp);
+    return stamp == null || !Number.isFinite(+date) ? '未知' : timestampFormatter.format(date);
+  };
   /* REQ-031 AC01: .axis 刻度（11px/600）逐字符宽度的保守估计（实测约 6.05px/字符），
      用于把绘图区宽度折算成可容纳的刻度数。 */
   const AXIS_CHAR_W = 7;
@@ -477,24 +481,20 @@
       return pageSet().filter(b => core.validDuration(b.npu_queue_seconds) && (npuFilter === 'all' || b.status === npuFilter));
     }
 
-    /* SVG presentation attributes do not accept var(), so status colors are
-       applied as inline style fills after the marks are in the DOM. TS28-004:
-       the fill follows this record's normalized result, never a default green. */
-    function paintMarks(svg) {
+    function indexMarks(svg, batches, points) {
       const groups = new Map();
-      marksByChart.set(svg, groups);
-      svg.querySelectorAll('.mark-hit .dot').forEach(dot => {
-        const mark = dot.closest('.mark-hit');
-        const batch = D.batches[+mark.dataset.i];
-        const result = batch ? core.recordResult(batch) : 'unknown';
-        dot.style.fill = statusFill[result] || statusFill.unknown;
-        mark.dataset.result = result;
-        dot.dataset.result = result;
-        if (batch?.pr != null) {
+      const marks = new Map();
+      const elements = svg.querySelectorAll('.mark-hit');
+      elements.forEach((mark, index) => {
+        const batch = batches[index];
+        marks.set(batch, mark);
+        if (batch.pr != null) {
           if (!groups.has(batch.pr)) groups.set(batch.pr, []);
           groups.get(batch.pr).push(mark);
         }
       });
+      marksByChart.set(svg, { groups, marks, overlap: core.indexOverlap(points) });
+      return elements;
     }
 
     function draw() {
@@ -541,19 +541,20 @@
          card P50 stay — "cancel the bucket median" is not "cancel all medians". */
       /* REQ-017: batches without a valid observed duration are not plotted at a fake 0. */
       const ordered = rows.filter(b => core.validDuration(b.duration_seconds) && b.e2e_exclusion_reason !== 'outside_integration_tests').slice().sort((a, b) => (a.status === 'success' ? 0 : 1) - (b.status === 'success' ? 0 : 1));
-      const raw = ordered.map(b => ({ x: x(b.start_at), y: y(b.duration_seconds || 0) }));
+      const raw = ordered.map(b => ({ i: batchIndex.get(b), x: x(b.start_at), y: y(b.duration_seconds || 0) }));
       /* Marks stay at measured coordinates; overlapping records are selectable in detail. */
       ordered.forEach((b, i) => {
         const point = raw[i];
-        out += core.circleMark(b, point.x, point.y, batchIndex.get(b), fillFor(b.status), 'e2e', point);
+        const result = core.recordResult(b);
+        out += core.circleMark(b, point.x, point.y, point.i, fillFor(result), 'e2e', point, result);
       });
       chartSvg.innerHTML = out;
-      paintMarks(chartSvg);
+      const marks = indexMarks(chartSvg, ordered, raw);
       const thresholdStat = `<div class="selection-stat metric"><span>耗时偏长阈值（页级 P90）</span><strong>${dur(threshold)}</strong></div>`;
       e2eStats.innerHTML = stats.count
         ? `<div class="selection-stat"><span>选区范围</span><strong>${spanText(viewEnd - viewStart)}</strong></div><div class="selection-stat"><span>有效样本</span><strong>${stats.count} 次</strong></div><div class="selection-stat metric"><span>平均（图内）</span><strong>${dur(stats.average)}</strong></div><div class="selection-stat metric"><span>P50（图内）</span><strong>${dur(stats.p50)}</strong></div><div class="selection-stat metric"><span>P90（图内）</span><strong>${dur(stats.p90)}</strong></div>${thresholdStat}`
         : `<div class="selection-empty">当前选区暂无已完成的有效样本</div>${thresholdStat}`;
-      bindMarks(chartSvg);
+      bindMarks(marks, ordered, 'e2e');
       refreshHighlight();
     }
 
@@ -597,17 +598,18 @@
       }
       /* TS28-006: no bucket-median curve or label on the NPU chart either. */
       const ordered = rows.slice().sort((a, b) => (a.status === 'success' ? 0 : 1) - (b.status === 'success' ? 0 : 1));
-      const raw = ordered.map(b => ({ x: x(b.start_at), y: y(b.npu_queue_seconds) }));
+      const raw = ordered.map(b => ({ i: batchIndex.get(b), x: x(b.start_at), y: y(b.npu_queue_seconds) }));
       ordered.forEach((b, i) => {
         const point = raw[i];
-        out += core.circleMark(b, point.x, point.y, batchIndex.get(b), fillFor(b.status), 'npu', point);
+        const result = core.recordResult(b);
+        out += core.circleMark(b, point.x, point.y, point.i, fillFor(result), 'npu', point, result);
       });
       npuChartSvg.innerHTML = out;
-      paintMarks(npuChartSvg);
+      const marks = indexMarks(npuChartSvg, ordered, raw);
       npuStats.innerHTML = stats.count
         ? `<div class="selection-stat"><span>选区范围</span><strong>${spanText(viewEnd - viewStart)}</strong></div><div class="selection-stat"><span>有效样本</span><strong>${stats.count} 次</strong></div><div class="selection-stat metric"><span>平均排队</span><strong>${dur(stats.average)}</strong></div><div class="selection-stat metric"><span>P50</span><strong>${dur(stats.p50)}</strong></div><div class="selection-stat metric"><span>P90</span><strong>${dur(stats.p90)}</strong></div>`
         : '<div class="selection-empty">当前选区暂无有效的 NPU 排队样本</div>';
-      bindMarks(npuChartSvg);
+      bindMarks(marks, ordered, 'npu');
       refreshHighlight();
     }
 
@@ -635,7 +637,7 @@
         let background = `<rect class="nav-bg" x="${p.l}" y="${p.t}" width="${W - p.l - p.r}" height="${plotH}" rx="2"/>`;
         /* REQ-017: the navigator maps only valid durations onto its height axis. */
         const navRows = rows.filter(b => core.validDuration(b.duration_seconds));
-        const max = Math.max(1, ...navRows.map(b => b.duration_seconds));
+        const max = navRows.reduce((top, batch) => Math.max(top, batch.duration_seconds), 1);
         navRows.forEach(b => {
           const cy = p.t + plotH - b.duration_seconds / max * (plotH - 5) - 2;
           background += `<circle class="nav-point" cx="${x(+new Date(b.start_at))}" cy="${cy}" r="1.6" style="fill:${fillFor(b.status)}"/>`;
@@ -881,7 +883,7 @@
     }
 
     function marksForPr(pr) {
-      return [...marksByChart.values()].flatMap(groups => groups.get(pr) || []);
+      return [...marksByChart.values()].flatMap(({ groups }) => groups.get(pr) || []);
     }
 
     function visibleSamePrCount(pr) {
@@ -990,8 +992,8 @@
     // after its initial placement. Re-anchor against the live, redrawn mark.
     function repositionCard() {
       if (tip.style.display !== 'block' || !currentTipBatch) return;
-      const mark = all('.mark-hit').find(candidate =>
-        D.batches[+candidate.dataset.i] === currentTipBatch && candidate.dataset.kind === currentTipKind);
+      const chart = currentTipKind === 'npu' ? npuChartSvg : chartSvg;
+      const mark = marksByChart.get(chart)?.marks.get(currentTipBatch);
       if (mark) lastHoverMark = mark;
       placeCard(mark || lastHoverMark);
     }
@@ -1026,17 +1028,13 @@
     }
 
     function candidatesFor(mark, b) {
-      const svg = mark.closest('svg');
-      const marks = svg ? [...svg.querySelectorAll('.mark-hit')] : [];
-      return core.overlapIndices(marks.map(m => ({ i: +m.dataset.i, x: +m.dataset.x, y: +m.dataset.y })),
-        +mark.dataset.x, +mark.dataset.y).map(i => D.batches[i]);
+      const chart = marksByChart.get(mark.closest('svg'));
+      return chart ? chart.overlap(+mark.dataset.x, +mark.dataset.y).map(i => D.batches[i]) : [b];
     }
 
-    function bindMarks(svg) {
-      svg.querySelectorAll('.mark-hit').forEach(mark => {
-        const b = D.batches[+mark.dataset.i];
-        if (!b) return;
-        const kind = mark.dataset.kind === 'npu' ? 'npu' : 'e2e';
+    function bindMarks(marks, batches, kind) {
+      marks.forEach((mark, index) => {
+        const b = batches[index];
         mark.onmouseenter = e => {
           clearTimeout(tipTimer);
           if (tipPinned) return;

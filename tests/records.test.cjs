@@ -74,6 +74,24 @@ test('TC01: pagination sizes 15/30/50 partition the sorted set', () => {
   assert.equal(p50.rows.length, 31, '50 → 31');
 });
 
+test('successive pages reuse a sorted selection until scope, sort or source changes', () => {
+  let builds = 0;
+  const select = R.cacheSelection((snapshot, state, sort) => {
+    builds++;
+    const records = state ? snapshot.filter(row => row.pr_state === state) : snapshot;
+    return R.sortRecords(records, sort, 'desc');
+  });
+  const full = select(tc01, '', 'duration');
+  assert.equal(R.paginate(full, 1, 15).total, 31);
+  assert.equal(R.paginate(select(tc01, '', 'duration'), 2, 15).page, 2);
+  assert.equal(builds, 1);
+
+  assert.equal(select(tc01, 'open', 'duration').length, 0);
+  assert.notEqual(select(tc01, '', 'queue'), full);
+  assert.equal(select(tc01.slice(0, 1), '', 'queue').length, 1);
+  assert.equal(builds, 4);
+});
+
 test('AC01: walking every page re-concatenates the full sort', () => {
   const merged = R.mergePages(tc01, 'duration', 'desc', 15);
   assert.deepEqual(merged, R.sortRecords(tc01, 'duration', 'desc'), 'pagination never reorders/drops');

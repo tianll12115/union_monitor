@@ -4,16 +4,41 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from time import sleep
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent
 
 
-def atomic_json(path, value):
+def atomic_write(path, data):
+    """Replace a public file only after its complete contents have been written."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix('.tmp')
-    tmp.write_text(json.dumps(value, ensure_ascii=False, separators=(',', ':')), 'utf-8')
-    tmp.replace(path)
+    tmp = path.parent / f'.{uuid4().hex}.tmp'
+    output = tmp.open('xb')
+    try:
+        with output:
+            output.write(data)
+        # Windows can briefly deny a replace while another writer or reader holds the target.
+        for delay in (0.01, 0.02, 0.04, 0.08):
+            try:
+                tmp.replace(path)
+                return
+            except PermissionError as error:
+                if getattr(error, 'winerror', None) not in (5, 32):
+                    raise
+                sleep(delay)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _encode_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+
+
+def atomic_json(path, value):
+    atomic_write(path, _encode_json(value))
 
 
 def save_database(snapshot, path=None):
@@ -67,14 +92,16 @@ def create_tables(db):
 
 def publish_snapshot(snapshot):
     name = snapshot['meta']['repository'].split('/')[-1]
+    payload = _encode_json(snapshot)
     for base in ['data', 'web/data']:
-        atomic_json(ROOT / base / 'repos' / (name + '.json'), snapshot)
+        atomic_write(ROOT / base / 'repos' / (name + '.json'), payload)
         if name == 'ubs-engine':
-            atomic_json(ROOT / base / 'snapshot.json', snapshot)
+            atomic_write(ROOT / base / 'snapshot.json', payload)
 
 
 def publish_index(entries, start_ms, end_ms):
     value = dict(schema_version=3, start_ms=start_ms, end_ms=end_ms,
                  generated_at=datetime.now(timezone.utc).isoformat(), repositories=entries)
+    payload = _encode_json(value)
     for base in ['data', 'web/data']:
-        atomic_json(ROOT / base / 'repositories.json', value)
+        atomic_write(ROOT / base / 'repositories.json', payload)

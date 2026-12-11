@@ -264,8 +264,8 @@ class SyntheticTreeTests(unittest.TestCase):
     def test_tampered_sort_tiebreak_exit_one(self):
         root = self.build_tree()
         self.tamper(root, 'core.js',
-                    "if(order==='submitted'||order==='created'){const s=numDesc(submissionValue(a,cutoffMs),submissionValue(b,cutoffMs));if(s)return s;return prIdentityTie(a,b);}",
-                    "return prIdentityTie(a,b);")
+                    "||numDesc(a.submission,b.submission)||prIdentityTie(a.pr,b.pr)",
+                    "||prIdentityTie(a.pr,b.pr)")
         code, report = self.run_tool(root)
         self.assertEqual(code, 1)
         self.assertGreater(report['pr_sorting']['mismatch_count'], 0)

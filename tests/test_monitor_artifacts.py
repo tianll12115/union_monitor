@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from monitor.catalog import Catalog
 from monitor.context import RunContext
@@ -63,6 +64,53 @@ class ArtifactFolderTests(unittest.TestCase):
             reports=module.load_project_reports(root,CATALOG,CONTEXT)
             self.assertEqual(reports['triton']['task_status'],'failed')
             self.assertIn('report',reports['triton']['error'])
+
+    def test_snapshot_contents_are_read_once_for_hashing_and_parsing(self):
+        module = self.loader()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            directory, _, _ = self.bundle(root, 'ubs')
+            snapshot = directory.resolve() / 'snapshot.json'
+            open_file = Path.open
+            reads = []
+
+            def track_reads(path, *args, **kwargs):
+                if path == snapshot:
+                    reads.append(path)
+                return open_file(path, *args, **kwargs)
+
+            with patch.object(Path, 'open', track_reads):
+                reports = module.load_project_reports(root, CATALOG, CONTEXT)
+            self.assertEqual(reports['ubs']['task_status'], 'success')
+            self.assertEqual(reads, [snapshot])
+
+    def test_snapshot_read_failure_has_an_artifact_error(self):
+        module = self.loader()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.bundle(root, 'ubs')
+            read_file = Path.read_bytes
+
+            def read(path):
+                if path.name == 'snapshot.json':
+                    raise PermissionError('unreadable')
+                return read_file(path)
+
+            with patch.object(Path, 'read_bytes', read):
+                with self.assertRaisesRegex(module.ArtifactError, 'snapshot.json: unreadable'):
+                    module.load_project_reports(root, CATALOG, CONTEXT)
+
+    def test_valid_hash_cannot_make_a_non_object_snapshot_valid(self):
+        module = self.loader()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            directory, report, _ = self.bundle(root, 'ubs')
+            raw = b'[]'
+            (directory / 'snapshot.json').write_bytes(raw)
+            report['snapshot_sha256'] = hashlib.sha256(raw).hexdigest()
+            (directory / 'collection-report.json').write_text(json.dumps(report), encoding='utf-8')
+            with self.assertRaisesRegex(module.ArtifactError, 'snapshot.json: expected a JSON object'):
+                module.load_project_reports(root, CATALOG, CONTEXT)
 
     def test_duplicate_reports_block_instead_of_last_file_wins(self):
         module=self.loader()

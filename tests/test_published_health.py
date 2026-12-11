@@ -3,7 +3,7 @@ import unittest
 import json
 from pathlib import Path
 from unittest.mock import patch
-from datetime import datetime, timezone
+from datetime import datetime, timedelta
 from scripts.published_health import deadlines, check_freshness, inspect_site
 
 
@@ -12,7 +12,7 @@ def clock(value):
 
 
 class PublishedFreshnessTests(unittest.TestCase):
-    def test_overnight_has_no_false_missed_morning_refresh(self):
+    def test_evening_refresh_keeps_ubs_on_its_own_daily_schedule(self):
         now = clock("2026-10-11T23:00:00+08:00")
         due = deadlines(now)
         self.assertEqual(due["triton"], clock("2026-10-11T20:00:00+08:00"))
@@ -23,7 +23,16 @@ class PublishedFreshnessTests(unittest.TestCase):
     def test_ongoing_run_gets_its_actual_timeout_and_delay_allowance(self):
         due = deadlines(clock("2026-10-11T08:30:00+08:00"))
         self.assertEqual(due["ubs"], clock("2026-10-10T07:30:00+08:00"))
-        self.assertEqual(due["triton"], clock("2026-10-10T20:00:00+08:00"))
+        self.assertEqual(due["triton"], clock("2026-10-11T04:00:00+08:00"))
+
+    def test_refresh_slots_use_beijing_time_and_include_publication_grace(self):
+        for hour in range(0, 24, 4):
+            with self.subTest(hour=hour):
+                slot = clock(f"2026-10-11T{hour:02d}:00:00+08:00")
+                grace = timedelta(minutes=105)
+                self.assertEqual(deadlines(slot + grace)["triton"], slot)
+                self.assertEqual(deadlines(slot + grace - timedelta(seconds=1))["triton"],
+                                 slot - timedelta(hours=4))
 
     def test_successful_noon_refresh_is_current_at_1430(self):
         due = deadlines(clock("2026-10-11T14:30:00+08:00"))
@@ -60,8 +69,14 @@ class PublishedHealthTests(unittest.TestCase):
         }
         def fetch(url):
             return json.dumps(data[url.rsplit("/", 1)[-1]]).encode()
+        def check(site, triton_manifest, ubs_manifest, *, fetch_resource):
+            if not problems:
+                for name in ("repositories.json", "triton.json"):
+                    fetch_resource(site.rstrip("/") + "/data/" + name)
+            return {}, problems or []
+
         with patch("scripts.published_health.verify_deployment.fetch", side_effect=fetch), patch(
-                "scripts.published_health.verify_deployment.check_all", return_value=({}, problems or [])):
+                "scripts.published_health.verify_deployment.check_all", side_effect=check):
             return inspect_site("https://example.test/monitor", clock("2026-10-11T23:00:00+08:00"))
 
     def test_healthy_check_does_not_invent_source_completeness(self):
@@ -105,8 +120,10 @@ class PublishedHealthTests(unittest.TestCase):
         def fetch(url):
             return files[url.rsplit("/", 1)[-1]]
 
-        with patch("scripts.published_health.verify_deployment.fetch", side_effect=fetch):
-            return inspect_site("https://example.test/monitor", clock("2026-12-08T20:00:00+08:00"))
+        with patch("scripts.published_health.verify_deployment.fetch", side_effect=fetch) as source:
+            report = inspect_site("https://example.test/monitor", clock("2026-12-08T20:00:00+08:00"))
+        self.assertCountEqual([call.args[0].rsplit("/", 1)[-1] for call in source.call_args_list], files)
+        return report
 
     def test_actions_freshness_uses_cutoff_without_legacy_index_metadata(self):
         cutoff = "2026-12-08T08:21:00Z"
@@ -142,7 +159,7 @@ class PublishedHealthTests(unittest.TestCase):
 
     def test_health_workflow_is_read_only_and_runs_after_refresh_grace(self):
         source = (Path(__file__).resolve().parents[1] / ".github/workflows/published-health.yml").read_text()
-        for required in ("45 1,5,9,11,13 * * *", "0 3 * * *", "-m scripts.published_health", "contents: read", "always()"):
+        for required in ("45 5,9,13,17,21 * * *", "0 3 * * *", "-m scripts.published_health", "contents: read", "always()"):
             self.assertIn(required, source)
         for forbidden in ("secrets.", "pages: write", "id-token: write", "deploy-pages", "triton.dashboard", "collect.py"):
             self.assertNotIn(forbidden, source)

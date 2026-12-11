@@ -40,7 +40,7 @@ class PublishCatalogTests(unittest.TestCase):
 
 
 class BootstrapTests(unittest.TestCase):
-    SITE = "https://tianli-backkom.github.io/union_monitor"
+    SITE = "https://tianll12115.github.io/union_monitor"
     FIXTURES = Path(__file__).resolve().parent / "fixtures" / "minimal"
 
     def setUp(self):
@@ -88,6 +88,25 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(devdata.main(), 0)
         self.assertEqual(set(requested), set(resources))
         self.assert_outputs()
+
+    def test_actions_index_bootstraps_actions_without_legacy_snapshot(self):
+        base = self.SITE + "/data/"
+        index = {"actions_snapshot": True, "repositories": [
+            {"name": "ubs-engine", "repository": "openeuler/ubs-engine", "snapshot": None},
+        ]}
+        actions = {"project_id": "ubs", "collector": "gitcode-actions-v1",
+                   "repositories": {"gitcode:openeuler/ubs-engine": {"prs": []}}, "window": {}}
+        resources = {
+            base + "repositories.json": json.dumps(index).encode(),
+            base + "ubs-actions.json": json.dumps(actions).encode(),
+            base + "triton.json": (self.FIXTURES / "triton.json").read_bytes(),
+        }
+        with patch.object(devdata, "fetch", side_effect=resources.__getitem__) as fetch, \
+                patch("sys.argv", ["devdata.py"]), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(devdata.main(), 0)
+        self.assertCountEqual([call.args[0] for call in fetch.call_args_list], resources)
+        self.assertEqual((self.web_data / "ubs-actions.json").read_bytes(), resources[base + "ubs-actions.json"])
+        self.assertFalse((self.root_data / "snapshot.json").exists())
 
     def test_explicit_json_url_writes_the_complete_triton_payload(self):
         url = "https://example.test/custom/triton.json?revision=1"

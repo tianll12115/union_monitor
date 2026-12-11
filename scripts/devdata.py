@@ -8,15 +8,15 @@ Modes:
 Files produced (online fetch or offline copy):
   web/data/repositories.json                  multi-repo index
   web/data/<repositories[].snapshot>          per-repo snapshots (e.g. repos/ubs-engine.json)
-  data/snapshot.json                          ubs-engine compat snapshot at repo root
-                                              (tests/frontend.test.cjs requires ../data/snapshot.json)
+  web/data/ubs-actions.json                    current UBS Actions snapshot when referenced
+  data/snapshot.json                          ubs-engine compat snapshot for offline/legacy data
   web/data/triton.json                        Triton dashboard JSON (legacy HTML also accepted)
 
 URL overrides (also handy for error-path testing):
   --ubs-url BASE    Base URL of the UBS monitor site.
-                    Default: https://tianli-backkom.github.io/union_monitor
+                    Default: https://tianll12115.github.io/union_monitor
   --triton-url URL  Full URL of Triton JSON, or an explicit legacy index.html.
-                    Default: https://tianli-backkom.github.io/union_monitor/data/triton.json
+                    Default: https://tianll12115.github.io/union_monitor/data/triton.json
 
 Examples:
   python3 scripts/devdata.py
@@ -36,7 +36,7 @@ from urllib.request import Request, urlopen
 
 USER_AGENT = "merged-monitor-devdata/1.0"
 TIMEOUT_SECONDS = 30
-DEFAULT_UBS_BASE = "https://tianli-backkom.github.io/union_monitor"
+DEFAULT_UBS_BASE = "https://tianll12115.github.io/union_monitor"
 DEFAULT_TRITON_URL = DEFAULT_UBS_BASE + "/data/triton.json"
 TRITON_DATA_RE = re.compile(r'<script type="application/json" id="data">(.*?)</script>', re.S)
 
@@ -134,6 +134,12 @@ def run_online(ubs_base: str, triton_url: str, written: list) -> None:
     repositories = index_payload["repositories"]
     if not isinstance(repositories, list):
         raise DevDataError("repositories.json: 'repositories' must be a list")
+    actions_snapshot = index_payload.get("actions_snapshot") is True
+    if actions_snapshot:
+        action_data = fetch(f"{ubs_base}/data/ubs-actions.json")
+        actions = parse_json(action_data, "ubs-actions.json")
+        require_keys(actions, ["project_id", "collector", "repositories", "window"], "ubs-actions.json")
+        write_file(WEB_DATA_DIR / "ubs-actions.json", action_data, written)
     write_file(WEB_DATA_DIR / "repositories.json",
                json.dumps(index_payload, ensure_ascii=False, indent=2).encode("utf-8") + b"\n", written)
 
@@ -152,10 +158,11 @@ def run_online(ubs_base: str, triton_url: str, written: list) -> None:
     if skipped:
         print(f"  (skipped {skipped} repositories without a snapshot)")
 
-    compat = parse_json(fetch(f"{ubs_base}/data/snapshot.json"), "snapshot.json")
-    require_keys(compat, ["meta", "prs"], "snapshot.json")
-    write_file(ROOT_DATA_DIR / "snapshot.json",
-               json.dumps(compat, ensure_ascii=False, indent=2).encode("utf-8") + b"\n", written)
+    if not actions_snapshot:
+        compat = parse_json(fetch(f"{ubs_base}/data/snapshot.json"), "snapshot.json")
+        require_keys(compat, ["meta", "prs"], "snapshot.json")
+        write_file(ROOT_DATA_DIR / "snapshot.json",
+                   json.dumps(compat, ensure_ascii=False, indent=2).encode("utf-8") + b"\n", written)
 
     publish_catalog(written=written)
 

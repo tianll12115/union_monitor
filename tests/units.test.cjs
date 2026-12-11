@@ -57,3 +57,16 @@ test('P-009: the P90 label is self-expressive and flags a small sample', () => {
   assert.equal(U.p90(840000, 1), 'P90 14.00 min · n=1 · 样本不足');
   assert.equal(U.p90(840000, 3), 'P90 14.00 min · n=3');
 });
+
+test('shared formatters retain Chinese grouping, precision and the Shanghai date boundary', () => {
+  assert.equal(U.number(1727), '1,727.00');
+  assert.equal(U.number(1727, 0), '1,727');
+  assert.equal(U.number(1727, 1), '1,727.0');
+  assert.equal(U.number(1727, 3), '1,727.000');
+  assert.equal(U.number(null), '—');
+  const timestamp = Date.parse('2026-10-21T23:09:02Z');
+  assert.equal(U.shanghaiDate(timestamp), '2026-10-22 07:09:02');
+  assert.equal(U.shanghaiDate(timestamp, true), '2026-10-22');
+  assert.equal(U.shanghaiDate(null), '—');
+  assert.equal(U.shanghaiDate('bad timestamp'), 'Invalid Date');
+});

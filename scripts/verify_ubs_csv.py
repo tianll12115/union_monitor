@@ -282,7 +282,7 @@ APP_CONTRACTS = (
     ('notice_failure', "notice.innerHTML='导出失败：'+esc(e.message)+' <button type=\"button\" data-role=\"retry-export\">重试</button>'"),
     ('notice_retry', "btn.onclick=()=>download(rows,name,meta)"),
     ('notice_role_status', "setAttribute('role','status')"),
-    ('date_shanghai', "toLocaleString('sv-SE',{timeZone:'Asia/Shanghai'"),
+    ('date_shanghai', 'const date=Units.shanghaiDate;'),
 )
 
 CORE_CONTRACTS = (
@@ -302,13 +302,12 @@ _NODE_SCRIPT = r"""
 const fs = require('fs');
 const payload = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const Metrics = require(process.argv[3]);
+const Units = require(process.argv[5]);
 const out = {nasty_csv: Metrics.csv(payload.nasty), row_sets: {}, dates: {}};
 for (const key of Object.keys(payload.row_sets))
   out.row_sets[key] = Metrics.csv(payload.row_sets[key]);
 for (const ms of payload.date_samples)
-  out.dates[String(ms)] = new Date(ms).toLocaleString('sv-SE', {
-    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit',
-    day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit'});
+  out.dates[String(ms)] = Units.shanghaiDate(ms);
 const rc = payload.repository_check;
 if (rc) {
   const index = JSON.parse(fs.readFileSync(rc.index_path, 'utf8'));
@@ -361,7 +360,7 @@ def _node_check(root, row_sets, date_samples):
             fh.write(_NODE_SCRIPT)
         proc = subprocess.run(
             ['node', script_path, payload_path, str(root / 'web/core.js'),
-             result_path],
+             result_path, str(root / 'web/units.js')],
             capture_output=True, text=True, timeout=300)
         if proc.returncode != 0:
             return {'status': 'error', 'stderr': proc.stderr[-2000:]}

@@ -1,8 +1,13 @@
 """UBS invalid timing evidence and collection-completeness regressions."""
 import copy
+import io
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import collect
 from metrics import extract_events, match_event, measure_batch, normalize_job
 from monitor.adapters.gitcode_jenkins import validate_snapshot
 from monitor.catalog import Catalog
@@ -87,6 +92,48 @@ class EventIdentityIntegrityTests(unittest.TestCase):
                 self.assertIsNone(matched['sha'])
         self.assertIsNone(match_event({'eventType': 'note', 'commentID': 7},
                                      [event, dict(event, id=8, discussion_id='7')]))
+
+    def test_batch_evidence_keeps_order_and_excludes_duplicate_or_missing_identity(self):
+        events = [{'id': value} for value in ('one', 'two', 'unlinked', None)]
+        batches = [dict(event_id=value, url=f'run/{i}', eligible=True, e2e_ms=200, request_ms=400, issues=[])
+                   for i, value in enumerate(('two', 'one', None, 'two'))]
+
+        issues = collect.link_batch_evidence(events, batches)
+
+        self.assertEqual([event['batch_urls'] for event in events], [
+            ['run/1'], ['run/0', 'run/3'], [], [],
+        ])
+        self.assertEqual([(batch['eligible'], batch['e2e_ms'], batch['request_ms']) for batch in batches], [
+            (False, None, None), (True, 200, 400), (True, 200, 400), (False, None, None),
+        ])
+        self.assertEqual(batches[0]['issues'], batches[3]['issues'])
+        self.assertIn('同一请求关联多个 trigger', batches[0]['issues'][0])
+        self.assertEqual(issues, ['请求事件未关联 trigger: unlinked', '请求事件缺少来源 ID，无法关联 trigger'])
+
+    def test_missing_event_id_does_not_drop_the_pr_in_the_jenkins_collector(self):
+        class Client:
+            observed_at = []
+
+            def pages(self, path, params=None):
+                if path.endswith('/pulls'):
+                    return [dict(number=7, created_at='2026-10-01T00:00:00Z',
+                                 base={'ref': 'master'}, title='Change', state='open')]
+                if path.endswith('/operate_logs'):
+                    return [dict(action='commit', content='added 1 commit',
+                                 created_at='2026-10-01T00:01:00Z')]
+                return []
+
+        args = SimpleNamespace(until='2026-10-02T00:00:00Z', days=3, limit=0, workers=1)
+        with patch.object(collect, 'save_database'), patch.object(collect, 'publish_snapshot'), redirect_stdout(io.StringIO()):
+            snapshot = collect.run(args, client=Client())
+
+        self.assertEqual(snapshot['meta']['collected_prs'], 1)
+        self.assertEqual(snapshot['meta']['errors'], [])
+        pr = snapshot['prs'][0]
+        self.assertEqual(pr['issues'], ['未发现门禁批次', '请求事件未关联 trigger: create',
+                                       '请求事件缺少来源 ID，无法关联 trigger'])
+        self.assertIsNone(pr['events'][-1]['id'])
+        self.assertEqual(pr['events'][-1]['batch_urls'], [])
 
 
 class CollectionCountIntegrityTests(unittest.TestCase):

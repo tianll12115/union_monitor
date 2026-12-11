@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "triton-refresh.yml"
 PAGES_WORKFLOW = ROOT / ".github" / "workflows" / "pages.yml"
 
-FALLBACK_URL = "https://tianli-backkom.github.io/union_monitor"
+FALLBACK_URL = "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}"
 
 
 class TritonWorkflowTests(unittest.TestCase):
@@ -82,30 +82,17 @@ class TritonWorkflowTests(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         self.assertRegex(self.workflow, r"(?ms)uses: actions/upload-pages-artifact@v3\s+with:\s+path: web\s*$")
 
-    def test_ensure_step_uses_fallback_site_and_fails_without_index(self):
-        self.assertIn("确保 UBS 数据", self.workflow)
+    def test_restore_uses_own_site_and_checks_bundle_before_collection(self):
         self.assertIn(f"SITE_FALLBACK_URL: {FALLBACK_URL}", self.workflow)
-        self.assertIn('"${SITE_FALLBACK_URL:-' + FALLBACK_URL + '}"', self.workflow)
-        self.assertIn("curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors", self.workflow)
-        self.assertIn('$(echo "$missing" | wc -w)', self.workflow)
-        # No-deploy guard: a still-missing UBS index must fail the build.
-        self.assertRegex(
-            self.workflow,
-            r"(?s)if \[ ! -s web/data/repositories\.json \]; then.*?exit 1",
+        commands = (
+            'python -X utf8 -m scripts.restore_ubs_snapshot --site "$SITE_FALLBACK_URL"',
+            'validate_bundle.py --ensure-manifest',
+            'python -X utf8 -m triton.dashboard --hours 72',
+            'from scripts.devdata import publish_catalog; publish_catalog()',
+            'uses: actions/upload-pages-artifact@v3',
         )
-
-    def test_ensure_step_covers_index_snapshot_and_repos(self):
-        self.assertIn("fetch web/data/repositories.json /data/repositories.json", self.workflow)
-        self.assertIn("fetch data/snapshot.json /data/snapshot.json", self.workflow)
-        self.assertIn('"/data/repos/$name.json"', self.workflow)
-        # REQ-012: the fallback also restores the published compat snapshot and
-        # the shared bundle manifest, then mirrors the repo-root copies the
-        # shared cache path set needs, logging every source.
-        self.assertIn("fetch web/data/snapshot.json /data/snapshot.json", self.workflow)
-        self.assertIn("fetch web/data/ubs-manifest.json /data/ubs-manifest.json", self.workflow)
-        self.assertIn("cp web/data/snapshot.json data/snapshot.json", self.workflow)
-        self.assertIn("cp web/data/repositories.json data/repositories.json", self.workflow)
-        self.assertIn("[ensure-UBS-data] summary: cache=", self.workflow)
+        positions = [self.workflow.index(command) for command in commands]
+        self.assertEqual(positions, sorted(positions))
 
     def test_checkout_uses_full_history_for_commit_mapping_tests(self):
         for text in (self.workflow, self.pages):

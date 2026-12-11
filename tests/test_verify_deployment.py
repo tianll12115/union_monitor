@@ -1,11 +1,12 @@
 import hashlib, json, os, shutil, tempfile, unittest, urllib.error
 from datetime import datetime
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import patch
 
 import validate_bundle
 from triton.quality import fingerprint
-from triton.verify_deployment import RETRIES, DeploymentMismatch, main as verify_main, run
+from triton.verify_deployment import RETRIES, DeploymentMismatch, check_all, main as verify_main, run
 
 SITE = "https://example.github.io/ubs_core_monitor"
 
@@ -47,7 +48,7 @@ class VerifyDeploymentTests(unittest.TestCase):
 
         def fake_fetch(url):
             calls.append(url)
-            if remaining[0] > 0:
+            if url.endswith('/data/triton.json') and remaining[0] > 0:
                 remaining[0] -= 1
                 raise urllib.error.URLError(f"connection reset: {url}")
             path = url.split("/data/", 1)[1]
@@ -69,7 +70,7 @@ class VerifyDeploymentTests(unittest.TestCase):
                                      "GITHUB_STEP_SUMMARY": str(summary)}):
             record = run(SITE, self.triton_manifest, self.ubs_manifest)
         self.assertIn(SITE + "/data/triton.json", calls, "must read the real /data/triton.json entry, not embedded HTML")
-        self.assertIn(SITE + "/data/repositories.json", calls)
+        self.assertEqual(calls.count(SITE + "/data/repositories.json"), 1)
         self.assertIn(SITE + "/data/repos/ubs-engine.json", calls)
         self.assertIn(SITE + "/data/ubs-manifest.json", calls)
         self.assertEqual(record["run_id"], "12345")
@@ -83,6 +84,40 @@ class VerifyDeploymentTests(unittest.TestCase):
         self.assertIn(SITE + "/data/triton.json", summary_text)
         self.assertIn(fingerprint(self.triton_payload), summary_text)
         self.assertIn(self.ubs_fingerprint, summary_text)
+
+    def test_verifier_checks_the_contents_of_the_same_index_it_used_to_derive_paths(self):
+        fetch, calls = self.publish()
+        index_url = SITE + '/data/repositories.json'
+
+        def swapping_fetch(url):
+            first = url not in calls
+            body = fetch(url)
+            return body + b'\n' if url == index_url and first else body
+
+        records, problems = check_all(SITE, self.triton_manifest, self.ubs_manifest,
+                                      fetch_resource=swapping_fetch)
+        self.assertEqual(calls.count(index_url), 1)
+        self.assertNotIn('ubs', records)
+        self.assertEqual(len(problems), 1)
+        self.assertIn('repositories.json', problems[0])
+        self.assertIn('sha256', problems[0])
+
+    def test_independent_checks_overlap_and_keep_success_records_in_order(self):
+        fetch, _ = self.publish()
+        concurrent_entries = {'triton.json', 'repositories.json', 'triton-manifest.json'}
+        barrier = Barrier(len(concurrent_entries), timeout=5)
+
+        def synchronized_fetch(url):
+            if url.rsplit('/', 1)[-1] in concurrent_entries:
+                barrier.wait()
+            return fetch(url)
+
+        records, problems = check_all(SITE, self.triton_manifest, self.ubs_manifest,
+                                      fetch_resource=synchronized_fetch)
+        self.assertFalse(problems)
+        self.assertEqual(list(records), ['triton', 'ubs', 'manifests'])
+        ubs_files = [record['file'] for record in records['ubs']['files']]
+        self.assertEqual(ubs_files, sorted(self.ubs_files))
 
     def test_stale_triton_data_fails_naming_the_file_without_claiming_rollback(self):
         # REQ-022 AC03: stale published data fails after bounded retries, names the

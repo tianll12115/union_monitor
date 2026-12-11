@@ -44,6 +44,8 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from repository_store import atomic_write
+
 MANIFEST_NAME = 'ubs-manifest.json'
 COMPAT_REPOSITORY = 'ubs-engine'
 
@@ -60,10 +62,6 @@ def info(message):
     print(f'[ubs-bundle] {message}', flush=True)
 
 
-def sha256_file(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
 def recompute_fingerprint(files):
     """Bundle fingerprint over a {relpath: sha256} table (sorted 'rel digest\\n' lines)."""
     return 'sha256:' + hashlib.sha256(
@@ -71,16 +69,22 @@ def recompute_fingerprint(files):
     ).hexdigest()
 
 
-def load_index(web):
+def _load_index(web):
     path = web / 'repositories.json'
     try:
-        index = json.loads(path.read_text('utf-8'))
+        raw = path.read_bytes()
+        index = json.loads(raw.decode('utf-8'))
     except OSError as error:
         raise ValueError(f'cannot read the index {path}: {error}') from error
     except ValueError as error:
         raise ValueError(f'the index {path} is not valid JSON: {error}') from error
     if not isinstance(index, dict) or not isinstance(index.get('repositories'), list) or not index['repositories']:
         raise ValueError(f'the index {path} must be an object with a non-empty repositories list')
+    return index, raw
+
+
+def load_index(web):
+    index, _ = _load_index(web)
     return index
 
 
@@ -88,6 +92,7 @@ def bundle_targets(web, index):
     """Ordered snapshot targets: (relpath, path, required, expected_repository, expected_range)."""
     targets = [('repositories.json', web / 'repositories.json', True, None, None)]
     names, snapshot_paths = set(), set()
+    web_root = web.resolve()
     for entry in index['repositories']:
         if not isinstance(entry, dict) or not entry.get('name') or not entry.get('repository'):
             raise ValueError(f'index entry without name/repository identity: {entry!r}')
@@ -107,7 +112,7 @@ def bundle_targets(web, index):
             raise ValueError(f'duplicate snapshot reference in the index: {snapshot}')
         snapshot_paths.add(snapshot)
         path = (web / snapshot).resolve()
-        if web.resolve() not in path.parents:
+        if web_root not in path.parents:
             raise ValueError(f"index entry {entry['name']} references a snapshot outside web/data: {snapshot}")
         expected_range = (index.get('start_ms'), index.get('end_ms')) if current_scope else None
         targets.append((snapshot, path, True, entry['repository'], expected_range))
@@ -137,25 +142,27 @@ def verify(root, new_version=False):
     web = root / 'web' / 'data'
     data = root / 'data'
     try:
-        index = load_index(web)
-        targets = bundle_targets(web, index)
+        index, index_bytes = _load_index(web)
+        # The first target is the index we have already read and parsed.
+        _, *targets = bundle_targets(web, index)
     except ValueError as error:
         fail(str(error))
         return None, [], 'absent', 1
-    referenced = sum(1 for _, _, required, _, _ in targets if required) - 1
+    referenced = sum(1 for _, _, required, _, _ in targets if required)
     info(f'index ok: {len(index["repositories"])} repositories, {referenced} snapshots referenced')
-    errors = 0
-    digests = []
+    errors = check_mirror('repositories.json', data, web, index_bytes)
+    digests = [('repositories.json', hashlib.sha256(index_bytes).hexdigest())]
     for rel, path, required, expected, expected_range in targets:
-        if not path.exists():
+        try:
+            raw = path.read_bytes()
+            payload = json.loads(raw.decode('utf-8'))
+        except FileNotFoundError:
             if required:
                 fail(f'missing snapshot {path} referenced by the index')
                 errors += 1
             else:
                 warn(f'{path} missing (ubs-engine compat copy; CI restores or fetches it)')
             continue
-        try:
-            payload = json.loads(path.read_text('utf-8'))
         except (OSError, ValueError) as error:
             fail(f'{path} is not valid JSON: {error}')
             errors += 1
@@ -165,50 +172,58 @@ def verify(root, new_version=False):
             errors += 1
             continue
         if expected is not None:
-            repository = payload.get('meta', {}).get('repository') if isinstance(payload, dict) else None
+            meta = payload.get('meta') if isinstance(payload, dict) else None
+            repository = meta.get('repository') if isinstance(meta, dict) else None
             if repository != expected:
                 fail(f'{path} belongs to {repository!r} but the index entry says {expected!r} (no cross-repo borrowing)')
                 errors += 1
                 continue
-        if expected_range is not None:
-            meta = payload.get('meta', {}) if isinstance(payload, dict) else {}
-            covered = (meta.get('start_ms'), meta.get('end_ms'))
-            if covered != expected_range:
-                fail(f'{path} covers {covered[0]}–{covered[1]} but the index window is '
-                     f'{expected_range[0]}–{expected_range[1]} (a stale snapshot must not ship as current scope)')
-                errors += 1
-                continue
-        digests.append((rel, sha256_file(path)))
+            if expected_range is not None:
+                covered = (meta.get('start_ms'), meta.get('end_ms'))
+                if covered != expected_range:
+                    fail(f'{path} covers {covered[0]}–{covered[1]} but the index window is '
+                         f'{expected_range[0]}–{expected_range[1]} (a stale snapshot must not ship as current scope)')
+                    errors += 1
+                    continue
+        digests.append((rel, hashlib.sha256(raw).hexdigest()))
+        if rel != 'ubs-actions.json':
+            errors += check_mirror(rel, data, web, raw)
     fingerprint = recompute_fingerprint({rel: digest for rel, digest in digests})
-    errors += check_mirrors(data, web, index)
+    errors += check_compat(data, web)
     manifest_state = check_manifest(web, digests, fingerprint, new_version=new_version)
     if manifest_state in ('mismatch', 'invalid'):
         errors += 1
     return fingerprint, digests, manifest_state, errors
 
 
-def check_mirrors(data, web, index):
-    """Repo-root mirrors must never disagree with the published copies."""
-    errors = 0
-    pairs = [('repositories.json', data / 'repositories.json', web / 'repositories.json')]
-    for entry in index['repositories']:
-        snapshot = entry.get('snapshot')
-        if snapshot:
-            pairs.append((snapshot, data / snapshot, web / snapshot))
-    pairs.append(('snapshot.json', data / 'snapshot.json', web / 'snapshot.json'))
-    for rel, mirror, published in pairs:
-        if mirror.exists() and published.exists():
-            if mirror.read_bytes() != published.read_bytes():
-                fail(f'mirror mismatch for {rel}: {mirror} differs from {published} (mixed versions)')
-                errors += 1
-        elif not mirror.exists():
-            warn(f'mirror {mirror} missing (local subset; the shared cache restores it in CI)')
+def check_mirror(rel, data, web, published):
+    """Compare the repo-root mirror with the exact published bytes we validated."""
+    mirror = data / rel
+    try:
+        if mirror.read_bytes() != published:
+            fail(f'mirror mismatch for {rel}: {mirror} differs from {web / rel} (mixed versions)')
+            return 1
+    except FileNotFoundError:
+        warn(f'mirror {mirror} missing (local subset; the shared cache restores it in CI)')
+    except OSError as error:
+        fail(f'cannot read mirror {mirror}: {error}')
+        return 1
+    return 0
+
+
+def check_compat(data, web):
     compat = data / 'snapshot.json'
     engine = web / 'repos' / (COMPAT_REPOSITORY + '.json')
-    if compat.exists() and engine.exists() and compat.read_bytes() != engine.read_bytes():
-        fail(f'{compat} does not match the current {engine} (stale compat snapshot = mixed versions)')
-        errors += 1
-    return errors
+    try:
+        if compat.read_bytes() != engine.read_bytes():
+            fail(f'{compat} does not match the current {engine} (stale compat snapshot = mixed versions)')
+            return 1
+    except FileNotFoundError:
+        pass  # A local subset may omit one of the legacy files.
+    except OSError as error:
+        fail(f'cannot compare compat and engine snapshots: {error}')
+        return 1
+    return 0
 
 
 def check_manifest(web, digests, fingerprint, new_version=False):
@@ -275,7 +290,7 @@ def write_manifest(web, digests, fingerprint):
         'files': {rel: digest for rel, digest in sorted(digests)},
     }
     path = web / MANIFEST_NAME
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', 'utf-8')
+    atomic_write(path, (json.dumps(payload, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
     info(f'manifest written: {path.name} ({len(payload["files"])} files, {fingerprint})')
 
 

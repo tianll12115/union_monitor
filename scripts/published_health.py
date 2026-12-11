@@ -15,7 +15,7 @@ from triton import verify_deployment
 from validate_bundle import valid_actions_snapshot
 
 SHANGHAI = timezone(timedelta(hours=8))
-SITE = "https://tianli-backkom.github.io/union_monitor"
+SITE = "https://tianll12115.github.io/union_monitor"
 
 
 def deadlines(now):
@@ -26,7 +26,7 @@ def deadlines(now):
     for project in ("ubs", "triton"):
         slots = [(7, 30, 195)]  # daily build timeout 180 min + publication allowance
         if project == "triton":
-            slots += [(hour, 0, 90) for hour in (8, 12, 16, 18, 20)]
+            slots += [(hour, 0, 105) for hour in range(0, 24, 4)]  # refresh + publication allowance
         candidates = []
         for offset in (-1, 0):
             for hour, minute, grace in slots:
@@ -56,9 +56,22 @@ def check_freshness(timestamps, now):
 def inspect_site(site, now):
     base = site.rstrip("/") + "/data/"
     with TemporaryDirectory(prefix="dashboard-health-") as directory:
+        inspected = {base + rel for rel in ("repositories.json", "triton.json", "ubs-actions.json")}
+        verified_bytes = {}
+
+        def fetch_resource(url):
+            if url in verified_bytes:
+                return verified_bytes[url]
+            data = verify_deployment.fetch(url)
+            if url in inspected:
+                verified_bytes[url] = data
+            return data
+
         manifests = {}
         for name in ("ubs", "triton"):
-            raw = verify_deployment.fetch(base + name + "-manifest.json")
+            url = base + name + "-manifest.json"
+            raw = verify_deployment.fetch(url)
+            verified_bytes[url] = raw
             manifests[name] = json.loads(raw)
             Path(directory, name + "-manifest.json").write_bytes(raw)
         # A remote manifest must not navigate out of the public data directory.
@@ -67,12 +80,16 @@ def inspect_site(site, now):
             if path.is_absolute() or ".." in path.parts or "\\" in rel or ":" in rel:
                 raise ValueError(f"unsafe manifest path: {rel!r}")
         records, problems = verify_deployment.check_all(
-            site, Path(directory, "triton-manifest.json"), Path(directory, "ubs-manifest.json"))
-        index = json.loads(verify_deployment.fetch(base + "repositories.json"))
-        payload = json.loads(verify_deployment.fetch(base + "triton.json"))
+            site, Path(directory, "triton-manifest.json"), Path(directory, "ubs-manifest.json"),
+            fetch_resource=fetch_resource)
+        if problems:
+            return {"site": site, "checked_at": now.isoformat(), "scope": "public integrity and freshness",
+                    "timestamps": {}, "checks": records, "problems": problems, "success": False}
+        index = json.loads(verified_bytes[base + "repositories.json"])
+        payload = json.loads(verified_bytes[base + "triton.json"])
         actions_snapshot = index.get("actions_snapshot") is True
         if actions_snapshot:
-            actions = json.loads(verify_deployment.fetch(base + "ubs-actions.json"))
+            actions = json.loads(verified_bytes[base + "ubs-actions.json"])
             if not valid_actions_snapshot(actions, index):
                 problems.append("ubs: incomplete Actions snapshot")
             window = actions.get("window") if isinstance(actions, dict) else None

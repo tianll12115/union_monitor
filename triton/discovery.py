@@ -1,4 +1,5 @@
 """Fail-closed GitHub discovery without a creation-age cutoff for reruns."""
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
@@ -29,7 +30,7 @@ def _interval_pages(api, path, declared):
         page += 1
 
 
-def interval_runs(api, start, end, event=None):
+def interval_runs(api, start, end, event=None, *, parallelism=1):
     """Query inclusive whole-second partitions without gaps or infinite splits."""
     from .dashboard import iso
     start, end = start.replace(microsecond=0), end.replace(microsecond=0)
@@ -42,23 +43,26 @@ def interval_runs(api, start, end, event=None):
     count = first.get("total_count") if isinstance(first, dict) else None
     if not isinstance(count, int) or isinstance(count, bool) or count < 0:
         raise RuntimeError(f"{path}: response has no usable total_count")
-    if count >= 1000:
-        seconds = int((end - start).total_seconds())
-        if seconds == 0:
-            raise RuntimeError(f"{path}: single-second interval exceeds GitHub's result cap")
-        middle = start + timedelta(seconds=seconds // 2)
-        return interval_runs(api, start, middle, event) + interval_runs(api, middle + timedelta(seconds=1), end, event)
-    rows = _interval_pages(api, path, count)
-    if rows is not None:
-        return rows
+    if count < 1000:
+        rows = _interval_pages(api, path, count)
+        if rows is not None:
+            return rows
     seconds = int((end - start).total_seconds())
     if seconds == 0:
         raise RuntimeError(f"{path}: single-second interval reaches GitHub's result cap")
     middle = start + timedelta(seconds=seconds // 2)
-    return interval_runs(api, start, middle, event) + interval_runs(api, middle + timedelta(seconds=1), end, event)
+    right_start = middle + timedelta(seconds=1)
+    if parallelism <= 1:
+        return interval_runs(api, start, middle, event) + interval_runs(api, right_start, end, event)
+    # Only disjoint creation partitions overlap in flight. A partition's pages
+    # still advance in order, with the same cap and duplicate checks.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        left = pool.submit(interval_runs, api, start, middle, event, parallelism=parallelism // 2)
+        right = interval_runs(api, right_start, end, event, parallelism=parallelism - parallelism // 2)
+        return left.result() + right
 
 
-def full_history_runs(api, start, end, rerun_lookback=None):
+def full_history_runs(api, start, end, rerun_lookback=None, *, parallelism=1):
     """Enumerate retained repository runs, optionally bounded by a rerun lookback.
 
     A run created inside the window is always discovered because the creation
@@ -77,7 +81,7 @@ def full_history_runs(api, start, end, rerun_lookback=None):
     from .dashboard import dt, iso
     origin = (datetime(2008, 1, 1, tzinfo=timezone.utc) if rerun_lookback is None
               else start - rerun_lookback)
-    rows = interval_runs(api, origin, end)
+    rows = interval_runs(api, origin, end, parallelism=parallelism)
     unique = {}
     identity_fields = ("id", "run_attempt", "event", "created_at", "run_started_at", "updated_at", "head_sha", "workflow_id", "path")
     for row in rows:

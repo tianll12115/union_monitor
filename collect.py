@@ -12,6 +12,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from metrics import ms, in_scope, normalize_job, extract_events, match_event, measure_batch, task_kind, pr_metrics, latest_submission, SUBMISSION_TIME_PROFILE, valid_milliseconds
@@ -193,6 +194,30 @@ def gate_reports(comments, trigger_urls, known=()):
     return reports,triggers
 
 
+def link_batch_evidence(events, batches):
+    """Attach verified request links and quarantine ambiguous latency samples."""
+    linked = defaultdict(list)
+    for batch in batches:
+        if batch['event_id'] is not None:
+            linked[batch['event_id']].append(batch)
+
+    for matches in linked.values():
+        if len(matches) > 1:
+            for batch in matches:
+                batch.update(eligible=False, e2e_ms=None, request_ms=None)
+                batch['issues'].append('同一请求关联多个 trigger，等待核验')
+
+    issues = [] if batches else ['未发现门禁批次']
+    for event in events:
+        event_id = event['id']
+        event['batch_urls'] = [batch['url'] for batch in linked.get(event_id, ())]
+        if event_id is None:
+            issues.append('请求事件缺少来源 ID，无法关联 trigger')
+        elif not event['batch_urls']:
+            issues.append('请求事件未关联 trigger: ' + event_id)
+    return issues
+
+
 def run(args, config=None, client=None):
 
     data=ROOT/'data';data.mkdir(exist_ok=True)
@@ -300,14 +325,7 @@ def run(args, config=None, client=None):
                 b=dict(url=u,number=int(u.rstrip('/').split('/')[-1]),trigger={'url':u},children=[],status='incomplete',eligible=False,cancelled=False,
                     e2e_ms=None,jenkins_ms=None,request_ms=None,event_id=None,event_type='unknown',sha=None,issues=['trigger 采集失败: '+str(e)])
             batches.append(b)
-        used=[b['event_id'] for b in batches if b['event_id']]
-        for b in batches:
-            if b['event_id'] and used.count(b['event_id'])>1:
-                b.update(eligible=False,e2e_ms=None,request_ms=None);b['issues'].append('同一请求关联多个 trigger，等待核验')
-        if not batches:issues.append('未发现门禁批次')
-        for e in events:
-            e['batch_urls']=[b['url'] for b in batches if b['event_id']==e['id']]
-            if not e['batch_urls']:issues.append('请求事件未关联 trigger: '+e['id'])
+        issues.extend(link_batch_evidence(events, batches))
         state='merged' if p.get('merged_at') or p.get('state')=='merged' else ('open' if p.get('state')=='open' else 'closed')
         return dict(repository=repo,number=n,title=p['title'],state=state,author=p.get('user',{}).get('login',''),url=f'https://gitcode.com/{repo}/pull/{n}',
             created_ms=ms(p['created_at']),merged_ms=ms(p.get('merged_at')),closed_ms=ms(p.get('closed_at')),head_sha=p.get('head',{}).get('sha'),

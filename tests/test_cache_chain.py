@@ -1,61 +1,40 @@
 """REQ-013: cold/warm cache and daily→incremental chain acceptance.
 
 These tests replay the production sequence against the real artifacts: the
-'Ensure UBS data' step is extracted verbatim from triton-refresh.yml and
-executed by bash, and every bundle gate runs validate_bundle.py itself.
+workflow's Python restore command and bundle gate are executed in temporary trees.
 
   warm cache A → daily update B → incremental publish ends at B (AC01)
   cold cache → fallback-site restore → complete bundle only (AC02)
   cache hit carrying an invalid artifact → publish blocked (AC03)
 
-Every step logs its restore source (cache hit / fallback / mirror) and the
-bundle fingerprint, so a verbose run doubles as the AC04 chain evidence.
+Restore logs successful fallback sources, cache hits and mirrored files.
+The bundle gate records the exact fingerprint of the restored bytes.
 """
 import json
-import os
+import io
 import shutil
-import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError, URLError
+
+from scripts.restore_ubs_snapshot import download, main, restore
 
 from test_bundle_verifier import (SHARED_CACHE_PATHS, fingerprint_of, run_verifier,
                                   write_bundle)
-
-ROOT = Path(__file__).resolve().parents[1]
 
 A_GENERATED_AT = '2026-10-08T03:01:57+00:00'
 B_GENERATED_AT = '2026-10-09T03:01:57+00:00'
 
 
-def ensure_script():
-    """Extract the production 'Ensure UBS data' script from the workflow."""
-    text = (ROOT / '.github' / 'workflows' / 'triton-refresh.yml').read_text(encoding='utf-8')
-    block = text[text.index('- name: Ensure UBS data'):]
-    body = block[block.index('run: |') + len('run: |'):]
-    end = len(body)
-    for marker in ('\n      - name: ', '\n  deploy:'):
-        pos = body.find(marker)
-        if pos != -1:
-            end = min(end, pos)
-    lines = []
-    for line in body[:end].splitlines():
-        if not line.strip():
-            lines.append('')
-        elif line.startswith(' ' * 10):
-            lines.append(line[10:])
-        else:
-            raise AssertionError(f'unexpected indentation in the ensure script: {line!r}')
-    return '\n'.join(lines) + '\n'
-
-
-def run_ensure(workspace, fallback_url, shim_dir):
-    """Run the extracted script with `python` resolved through a python3 shim."""
-    env = dict(os.environ, SITE_FALLBACK_URL=str(fallback_url),
-               PATH=f'{shim_dir}{os.pathsep}{os.environ["PATH"]}')
-    proc = subprocess.run(['bash', '-c', ensure_script()], cwd=str(workspace), env=env,
-                          capture_output=True, text=True, encoding='utf-8')
-    return proc.returncode, proc.stdout + proc.stderr
+def run_ensure(workspace, fallback_url):
+    output = io.StringIO()
+    with patch('sys.argv', ['restore_ubs_snapshot', '--root', str(workspace), '--site', fallback_url]), \
+            redirect_stdout(output):
+        code = main()
+    return code, output.getvalue()
 
 
 def copy_shared(source, target):
@@ -77,15 +56,10 @@ def publish_site(bundle, site):
     shutil.copytree(bundle / 'web' / 'data', site / 'data', dirs_exist_ok=True)
 
 
-@unittest.skipIf(os.name == 'nt', 'replays POSIX bash/curl workflow scripts; Linux CI runs them')
 class CacheChainTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='ubs-chain-'))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        self.shim = self.tmp / 'shim'
-        self.shim.mkdir()
-        (self.shim / 'python').write_text('#!/bin/sh\nexec python3 "$@"\n')
-        (self.shim / 'python').chmod(0o755)
 
     def site_url(self, site):
         return site.resolve().as_uri()
@@ -109,9 +83,9 @@ class CacheChainTests(unittest.TestCase):
 
         workspace = self.tmp / 'incremental'
         copy_shared(cache, workspace)         # the incremental restores the cache
-        code, log = run_ensure(workspace, self.site_url(site), self.shim)
+        code, log = run_ensure(workspace, self.site_url(site))
         self.assertEqual(code, 0, log)
-        self.assertIn('summary: cache=4 fallback=0 mirrored=0 missing=0', log)
+        self.assertIn('summary: cache=5 fallback=0 mirrored=0', log)
         code, out = run_verifier(workspace, '--ensure-manifest')
         self.assertEqual(code, 0, out)
         self.assertIn('manifest=verified', out)
@@ -136,9 +110,9 @@ class CacheChainTests(unittest.TestCase):
         publish_site(bundle, site)
         workspace = self.tmp / 'incremental'
         workspace.mkdir()                     # cold: nothing restored from cache
-        code, log = run_ensure(workspace, self.site_url(site), self.shim)
+        code, log = run_ensure(workspace, self.site_url(site))
         self.assertEqual(code, 0, log)
-        self.assertIn('summary: cache=0 fallback=4 mirrored=4 missing=0', log)
+        self.assertIn('summary: cache=0 fallback=5 mirrored=4', log)
         code, out = run_verifier(workspace, '--ensure-manifest')
         self.assertEqual(code, 0, out)
         self.assertIn('manifest=verified', out)
@@ -156,13 +130,9 @@ class CacheChainTests(unittest.TestCase):
         (site / 'data/repos/ubs-comm.json').unlink()
         workspace = self.tmp / 'incremental'
         workspace.mkdir()
-        code, log = run_ensure(workspace, self.site_url(site), self.shim)
-        self.assertEqual(code, 0, log)        # ensure logs the gap; only the index is fatal there
-        self.assertIn('missing=1', log)
-        self.assertIn('NOT complete', log)
-        # REQ-020 AC03: the error report names the specific missing reference
-        # and its restore source (fallback site URL + remote path).
-        self.assertIn('download failed', log)
+        code, log = run_ensure(workspace, self.site_url(site))
+        self.assertEqual(code, 1, log)
+        self.assertIn('refusing to deploy', log)
         self.assertIn('/data/repos/ubs-comm.json', log)
         code, out = run_verifier(workspace, '--ensure-manifest')
         self.assertNotEqual(code, 0)          # ...but the bundle gate blocks the deploy
@@ -177,7 +147,7 @@ class CacheChainTests(unittest.TestCase):
         copy_shared(bundle, workspace)
         (workspace / 'web/data/repositories.json').unlink()
         (workspace / 'data/repositories.json').unlink()
-        code, log = run_ensure(workspace, self.site_url(self.tmp / 'void'), self.shim)
+        code, log = run_ensure(workspace, self.site_url(self.tmp / 'void'))
         self.assertEqual(code, 1, log)
         self.assertIn('refusing to deploy', log)
         print('[chain] AC02 guard: index missing everywhere → exit 1')
@@ -198,9 +168,9 @@ class CacheChainTests(unittest.TestCase):
             shutil.copy2(bundle_a / rel, cache / rel)  # coherent old-vintage pair
         workspace = self.tmp / 'incremental'
         copy_shared(cache, workspace)
-        code, log = run_ensure(workspace, self.site_url(self.tmp / 'void'), self.shim)
+        code, log = run_ensure(workspace, self.site_url(self.tmp / 'void'))
         self.assertEqual(code, 0, log)        # ensure sees complete files...
-        self.assertIn('summary: cache=4 fallback=0 mirrored=0 missing=0', log)
+        self.assertIn('summary: cache=5 fallback=0 mirrored=0', log)
         code, out = run_verifier(workspace, '--ensure-manifest')
         self.assertNotEqual(code, 0)          # ...but the manifest gate blocks the deploy
         self.assertIn('manifest mismatch', out)
@@ -209,8 +179,7 @@ class CacheChainTests(unittest.TestCase):
 
     def test_cold_start_empty_snapshot_file_blocks_deploy(self):
         # REQ-020 AC01: a fallback site serving a 0-byte snapshot "restores"
-        # fine (HTTP 200, empty body) — the ensure step even reports the
-        # bundle complete; only the bundle gate catches the empty file.
+        # as HTTP 200. An empty body is rejected before collection.
         bundle = self.tmp / 'B'
         write_bundle(bundle, generated_at=B_GENERATED_AT, pr_count=2)
         run_verifier(bundle, '--write-manifest')
@@ -219,19 +188,18 @@ class CacheChainTests(unittest.TestCase):
         (site / 'data/repos/ubs-comm.json').write_bytes(b'')
         workspace = self.tmp / 'incremental'
         workspace.mkdir()
-        code, log = run_ensure(workspace, self.site_url(site), self.shim)
-        self.assertEqual(code, 0, log)
-        self.assertIn('summary: cache=0 fallback=4 mirrored=3 missing=0', log)
+        code, log = run_ensure(workspace, self.site_url(site))
+        self.assertEqual(code, 1, log)
+        self.assertIn('missing or empty', log)
         code, out = run_verifier(workspace, '--ensure-manifest')
         self.assertNotEqual(code, 0)
         self.assertIn('ubs-comm', out)
-        self.assertIn('not valid JSON', out)
+        self.assertIn('missing', out)
         print('[chain] REQ-020 AC01: empty restored snapshot → deploy blocked')
 
     def test_pending_and_first_failed_entries_restore_without_fake_success(self):
         # REQ-020 AC02: pending / first-failed repositories have no snapshot
-        # on the site; the restore logs the download failures and the bundle
-        # gate still passes — they stay uncollected, never fabricated success.
+        # on the site and should remain uncollected without fallback calls.
         bundle = self.tmp / 'B'
         write_bundle(bundle, generated_at=B_GENERATED_AT, pr_count=2)
         index_path = bundle / 'web/data/repositories.json'
@@ -252,18 +220,47 @@ class CacheChainTests(unittest.TestCase):
         publish_site(bundle, site)
         workspace = self.tmp / 'incremental'
         workspace.mkdir()
-        code, log = run_ensure(workspace, self.site_url(site), self.shim)
+        code, log = run_ensure(workspace, self.site_url(site))
         self.assertEqual(code, 0, log)
-        self.assertIn('web/data/repos/ubs-virt.json is missing; downloading', log)
-        self.assertIn('download failed', log)
-        self.assertIn('summary: cache=0 fallback=4 mirrored=4 missing=2', log)
-        self.assertIn('NOT complete', log)
+        self.assertIn('summary: cache=0 fallback=5 mirrored=4', log)
+        self.assertNotIn('ubs-virt.json', log)
+        self.assertNotIn('ubs-io.json', log)
         code, out = run_verifier(workspace, '--ensure-manifest')
         self.assertEqual(code, 0, out)
         self.assertIn('manifest=verified', out)
         self.assertFalse((workspace / 'web/data/repos/ubs-virt.json').exists())
         self.assertFalse((workspace / 'web/data/repos/ubs-io.json').exists())
         print('[chain] REQ-020 AC02: pending/first-failed restore without fabricated snapshots')
+
+    def test_warm_actions_only_snapshot_makes_zero_network_calls(self):
+        web = self.tmp / 'web' / 'data'
+        web.mkdir(parents=True)
+        index = {'actions_snapshot': True, 'repositories': [
+            {'name': f'ubs-{number}', 'repository': f'openeuler/ubs-{number}',
+             'status': 'pending', 'snapshot': None}
+            for number in range(9)
+        ]}
+        (web / 'repositories.json').write_text(json.dumps(index), 'utf-8')
+        (web / 'ubs-actions.json').write_text(json.dumps({
+            'project_id': 'ubs', 'collector': 'gitcode-actions-v1', 'errors': [],
+            'repositories': {'gitcode:' + row['repository']: {} for row in index['repositories']},
+        }), 'utf-8')
+        code, output = run_verifier(self.tmp, '--write-manifest')
+        self.assertEqual(code, 0, output)
+        with patch('scripts.restore_ubs_snapshot.download') as fetch:
+            restore(self.tmp, 'https://example.test/monitor')
+        fetch.assert_not_called()
+
+    def test_legacy_bundle_can_start_without_a_manifest_or_compat_file(self):
+        old = self.tmp / 'old'
+        write_bundle(old, compat=False, mirrors=False)
+        site = self.tmp / 'site'
+        publish_site(old, site)
+        target = self.tmp / 'target'
+        self.assertEqual(run_ensure(target, self.site_url(site))[0], 0)
+        code, output = run_verifier(target, '--ensure-manifest')
+        self.assertEqual(code, 0, output)
+        self.assertIn('manifest=created', output)
 
     def test_warm_incomplete_cache_with_unavailable_file_blocks_deploy(self):
         # REQ-020 AC03: the cache path runs the same integrity check as the
@@ -281,16 +278,66 @@ class CacheChainTests(unittest.TestCase):
         (site / 'data/repos/ubs-comm.json').unlink()
         workspace = self.tmp / 'incremental'
         copy_shared(cache, workspace)
-        code, log = run_ensure(workspace, self.site_url(site), self.shim)
-        self.assertEqual(code, 0, log)
-        self.assertIn('summary: cache=3 fallback=0 mirrored=0 missing=1', log)
-        self.assertIn('download failed', log)
-        self.assertIn('NOT complete', log)
+        code, log = run_ensure(workspace, self.site_url(site))
+        self.assertEqual(code, 1, log)
+        self.assertIn('missing or empty', log)
+        self.assertIn('repos/ubs-comm.json', log)
         code, out = run_verifier(workspace, '--ensure-manifest')
         self.assertNotEqual(code, 0)
         self.assertIn('ubs-comm', out)
         self.assertIn('missing', out)
         print('[chain] REQ-020 AC03: warm incomplete cache → same bundle gate blocks')
+
+
+class RestoreDownloadTests(unittest.TestCase):
+    def test_permanent_http_errors_do_not_retry(self):
+        url = 'https://example.test/data/missing.json'
+        with patch('scripts.restore_ubs_snapshot.urlopen') as request, patch('scripts.restore_ubs_snapshot.time.sleep') as wait:
+            request.side_effect = HTTPError(url, 404, 'Not Found', {}, None)
+            self.assertIsNone(download(url))
+            request.side_effect = HTTPError(url, 403, 'Forbidden', {}, None)
+            with self.assertRaises(HTTPError):
+                download(url)
+            self.assertEqual(request.call_count, 2)
+            wait.assert_not_called()
+
+    def test_transient_http_and_transport_errors_retry(self):
+        url = 'https://example.test/data/snapshot.json'
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = b'{}'
+        with patch('scripts.restore_ubs_snapshot.urlopen', side_effect=[
+            HTTPError(url, 503, 'Unavailable', {}, None), URLError('reset'), response,
+        ]) as request, patch('scripts.restore_ubs_snapshot.time.sleep') as wait:
+            self.assertEqual(download(url), b'{}')
+            self.assertEqual(request.call_count, 3)
+            self.assertEqual([entry.args[0] for entry in wait.call_args_list], [1, 2])
+
+    def test_transient_error_exhausts_the_retry_budget(self):
+        for error in (URLError('reset'), HTTPError('https://example.test', 429, 'Limit', {}, None)):
+            with self.subTest(error=error), patch('scripts.restore_ubs_snapshot.urlopen', side_effect=error) as request, \
+                    patch('scripts.restore_ubs_snapshot.time.sleep') as wait:
+                with self.assertRaises(type(error)):
+                    download('https://example.test')
+                self.assertEqual(request.call_count, 3)
+                self.assertEqual(wait.call_count, 2)
+
+    def test_unsafe_paths_and_invalid_manifest_are_rejected(self):
+        with tempfile.TemporaryDirectory() as home:
+            root = Path(home)
+            web = root / 'web' / 'data'
+            write_bundle(root)
+            (web / 'ubs-manifest.json').write_text('{"files":[]}', 'utf-8')
+            code, log = run_ensure(root, 'https://example.test')
+            self.assertEqual(code, 1, log)
+            self.assertIn('manifest files must be an object', log)
+            index_path = web / 'repositories.json'
+            index = json.loads(index_path.read_bytes())
+            index['repositories'][0]['snapshot'] = 'repos/special:alias.json'
+            index_path.write_text(json.dumps(index), 'utf-8')
+            (web / 'ubs-manifest.json').write_text('{"files":{}}', 'utf-8')
+            code, log = run_ensure(root, 'https://example.test')
+            self.assertEqual(code, 1, log)
+            self.assertIn('unsafe UBS snapshot path', log)
 
 
 if __name__ == '__main__':

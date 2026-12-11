@@ -100,8 +100,7 @@ const sampleEligible = (row, metric = 'e2e') => !!row
     return domainStart + (x - p.l) / plotW * (domainEnd - domainStart);
   }
 
-  function percentile(values, q) {
-    const sorted = values.slice().sort((a, b) => a - b);
+  function percentile(sorted, q) {
     if (!sorted.length) return null;
     const position = (sorted.length - 1) * q;
     const lower = Math.floor(position), upper = Math.ceil(position);
@@ -111,14 +110,24 @@ const sampleEligible = (row, metric = 'e2e') => !!row
   /* REQ-017: chart/summary statistics count only valid durations. EC-005: the
      NPU chart reads the NPU value (npu_queue_seconds), never the E2E duration. */
   function chartStats(rows, metric = 'e2e') {
-    const valueOf = row => metric === 'npu' ? row.npu_queue_seconds : row.duration_seconds;
-    const observed = rows.map(valueOf).filter(validDuration);
-    const completed = rows.filter(row => sampleEligible(row, metric)).map(valueOf);
+    const field = metric === 'npu' ? 'npu_queue_seconds' : 'duration_seconds';
+    const completed = [];
+    let max = null, sum = 0;
+    for (const row of rows) {
+      const value = row[field];
+      if (!validDuration(value)) continue;
+      max = max == null ? value : Math.max(max, value);
+      if (sampleEligible(row, metric)) {
+        completed.push(value);
+        sum += value;
+      }
+    }
+    completed.sort((a, b) => a - b);
     return {
-      max: observed.length ? Math.max(...observed) : 300,
+      max: max ?? 300,
       p90: percentile(completed, 0.9),
       p50: percentile(completed, 0.5),
-      average: completed.length ? completed.reduce((sum, value) => sum + value, 0) / completed.length : null,
+      average: completed.length ? sum / completed.length : null,
       count: completed.length,
     };
   }
@@ -129,7 +138,7 @@ const sampleEligible = (row, metric = 'e2e') => !!row
 
   function dashboardStats(rows) {
     const completed = rows.filter(row => sampleEligible(row));
-    const values = completed.map(row => row.duration_seconds);
+    const values = completed.map(row => row.duration_seconds).sort((a, b) => a - b);
     return {
       prs: new Set(rows.map(row => row.pr).filter(Boolean)).size,
       batches: rows.length,
@@ -206,12 +215,15 @@ const sampleEligible = (row, metric = 'e2e') => !!row
     return (kind === 'npu' ? 'NPU 排队详情：PR #' : 'E2E 详情：PR #') + pr + ' ' + attempt + ' ' + sha;
   }
 
-  function circleMark(batch, cx, cy, index, color, kind, anchor) {
+  function circleMark(batch, cx, cy, index, color, kind, anchor, result) {
     /* TS28-005 AC1: every point uses the same 3.5 CSS px radius so the same-PR
        highlight (7 px) is measured against one documented base size. */
     const radius = 3.5;
     const ax = anchor ? ` data-anchor-x="${anchor.x}" data-anchor-y="${anchor.y}"` : ` data-anchor-x="${cx}" data-anchor-y="${cy}"`;
-    return `<g class="mark-hit" data-i="${index}" data-kind="${kind || 'e2e'}" data-x="${cx}" data-y="${cy}"${ax} role="button" tabindex="0" aria-label="${markLabel(batch, kind)}" transform="translate(${cx} ${cy})"><circle class="hit-area" r="8"/><circle class="dot" r="${radius}" fill="${color}"/></g>`;
+    const resultAttribute = result ? ` data-result="${result}"` : '';
+    // SVG presentation attributes do not resolve CSS custom properties.
+    const fillStyle = result ? ` style="fill:${color}"` : '';
+    return `<g class="mark-hit" data-i="${index}" data-kind="${kind || 'e2e'}" data-x="${cx}" data-y="${cy}"${ax}${resultAttribute} role="button" tabindex="0" aria-label="${markLabel(batch, kind)}" transform="translate(${cx} ${cy})"><circle class="hit-area" r="8"/><circle class="dot" r="${radius}" fill="${color}"${resultAttribute}${fillStyle}/></g>`;
   }
 
   function normalizeE2ePayload(payload) {
@@ -243,7 +255,40 @@ const sampleEligible = (row, metric = 'e2e') => !!row
     return points.filter(p => Math.hypot(p.x - x, p.y - y) < 8).map(p => p.i);
   }
 
-  return { metricAccounting, normalizeE2ePayload, prHistory, overlapIndices, selectWindow, windowForHours, moveWindow, spreadPoints, layoutPoints, yAxisMarginLeft, navTimeAt, chartStats, filterBranches, dashboardStats, circleMark, markLabel, validDuration, sampleEligible, e2eIdentityKnown, startSourceLabel };
+  /* The hit radius equals the grid cell width, so only nine cells can match.
+     Keep the original chart order for the overlap chooser. */
+  function indexOverlap(points) {
+    const radius = 8;
+    const cells = new Map();
+    const cellIndex = coordinate => Math.floor(coordinate / radius);
+    points.forEach(({ i, x, y }, order) => {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      const cx = cellIndex(x), cy = cellIndex(y);
+      if (!cells.has(cx)) cells.set(cx, new Map());
+      const column = cells.get(cx);
+      if (!column.has(cy)) column.set(cy, []);
+      column.get(cy).push({ i, x, y, order });
+    });
+    return (x, y) => {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return [];
+      const nearby = [];
+      const cx = cellIndex(x), cy = cellIndex(y);
+      for (let dx = -1; dx <= 1; dx++) {
+        const column = cells.get(cx + dx);
+        if (!column) continue;
+        for (let dy = -1; dy <= 1; dy++) {
+          const bucket = column.get(cy + dy);
+          if (!bucket) continue;
+          for (const point of bucket) {
+            if (Math.hypot(point.x - x, point.y - y) < radius) nearby.push(point);
+          }
+        }
+      }
+      return nearby.sort((a, b) => a.order - b.order).map(point => point.i);
+    };
+  }
+
+  return { metricAccounting, normalizeE2ePayload, prHistory, overlapIndices, indexOverlap, selectWindow, windowForHours, moveWindow, spreadPoints, layoutPoints, yAxisMarginLeft, navTimeAt, chartStats, filterBranches, dashboardStats, circleMark, markLabel, validDuration, sampleEligible, e2eIdentityKnown, startSourceLabel };
 });
 
 /* ---- T8 additions (appended; the prefix above is the original module plus

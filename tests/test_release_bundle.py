@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from monitor.assemble import is_publishable
 from monitor.bundle import (assemble_verified, build_site_manifest,
@@ -124,6 +125,30 @@ class BundleAssemblyTests(unittest.TestCase):
         before = json.dumps(manifest, sort_keys=True)
         verify_site_manifest(manifest, self.root)
         self.assertEqual(json.dumps(manifest, sort_keys=True), before)
+
+    def test_large_snapshot_is_hashed_once_and_shared_by_report_and_manifest_checks(self):
+        reports, spec = materialize(self.root)
+        report = reports['ubs']
+        rel = report['snapshot_path']
+        payload = b'{"fixture":"' + b'x' * (768 * 1024) + b'"}'
+        report['snapshot_sha256'] = write_file(self.root, rel, payload)
+        source = self.root / rel
+        open_file = Path.open
+        reads = []
+
+        def track_reads(path, *args, **kwargs):
+            if path == source:
+                reads.append(path)
+            return open_file(path, *args, **kwargs)
+
+        with patch.object(Path, 'open', track_reads):
+            _, manifest = assemble_verified(
+                CATALOG, context(), reports, self.root, release_id='rel-1',
+                published_at='2026-10-10T00:30:00Z', resource_spec=spec,
+            )
+        self.assertEqual(reads, [source])
+        self.assertEqual(manifest['resources'][rel]['sha256'], sha(payload))
+        self.assertEqual(manifest['resources'][rel]['size'], len(payload))
 
     def test_fake_success_wrong_run_is_rejected(self):
         reports, spec = materialize(self.root)

@@ -1,5 +1,6 @@
 """Collect the UBS Actions cohort and stage it for Pages."""
 
+import hashlib
 import json
 import os
 from datetime import datetime, timezone
@@ -9,6 +10,26 @@ from tempfile import TemporaryDirectory
 from repository_store import atomic_json
 from .adapters.gitcode_actions import collect
 from .context import RunContext, iso_utc
+
+
+def overview_snapshot(snapshot):
+    """Project the same window, PR feedback and run totals without job evidence."""
+    overview = {key: snapshot[key] for key in (
+        "project_id", "collector", "collected_at", "window", "errors", "snapshot_id",
+    )}
+    repositories = {}
+    for identity, repo in snapshot["repositories"].items():
+        prs = []
+        for pr in repo["prs"]:
+            row = {key: pr[key] for key in (
+                "repository", "number", "state", "base_branch", "created_ms", "merged_ms", "feedback",
+            ) if key in pr}
+            row["runs"] = [{**{key: run[key] for key in (
+                "id", "status", "outcome", "number", "start_ms", "end_ms",
+            ) if key in run}, "jobs": []} for run in pr["runs"]]
+            prs.append(row)
+        repositories[identity] = {"meta": repo["meta"], "prs": prs}
+    return {**overview, "repositories": repositories}
 
 
 def refresh(root, project, cutoff, collector=collect):
@@ -22,7 +43,9 @@ def refresh(root, project, cutoff, collector=collect):
         report = collector(project, context, work)
         if report["collection_status"] != "success" or report.get("validation_status") != "passed":
             raise RuntimeError(report.get("error") or "Actions repository validation failed")
-        snapshot = json.loads((Path(work) / "ubs" / "snapshot.json").read_text("utf-8"))
+        raw = (Path(work) / "ubs" / "snapshot.json").read_bytes()
+        snapshot = json.loads(raw)
+        snapshot["snapshot_id"] = hashlib.sha256(raw).hexdigest()
     web = root / "web" / "data"
     index_file = web / "repositories.json"
     if index_file.exists():
@@ -35,6 +58,7 @@ def refresh(root, project, cutoff, collector=collect):
                 "name": slug.split("/")[-1], "repository": slug, "status": "pending",
             })
     index["actions_snapshot"] = True
+    index["actions_overview"] = overview_snapshot(snapshot)
     atomic_json(web / "ubs-actions.json", snapshot)
     atomic_json(index_file, index)
     mirror = root / "data" / "repositories.json"

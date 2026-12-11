@@ -195,6 +195,15 @@ class SyntheticTreeTests(unittest.TestCase):
         self.assertIn('app.js:http_error',
                       report['source_contracts']['missing'])
 
+    def test_tampered_cache_policy_cannot_serve_an_unvalidated_snapshot(self):
+        root = self.build_tree()
+        self.tamper(root, 'app.js', "const cache=manual?'reload':'no-cache';",
+                    "const cache=manual?'reload':'default';")
+        code, report = self.run_tool(root)
+        self.assertEqual(code, 1)
+        self.assertIn('app.js:fetch_revalidate_or_force',
+                      report['source_contracts']['missing'])
+
 
 class CommittedEvidenceTests(unittest.TestCase):
     """提交证据（freshness-evidence.json）：冻结输入保持结论。"""

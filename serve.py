@@ -8,6 +8,10 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 class Handler(SimpleHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    timeout = 30
+    disable_nagle_algorithm = True
+
     def do_POST(self):
         if self.path!='/api/export':
             self.send_error(404);return

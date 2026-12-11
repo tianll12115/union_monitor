@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import html
 import http.client
 import json
@@ -481,6 +482,7 @@ class GitHub:
     def get(self, url, payload=None):
         target = url if url.startswith("https://") else API + url
         headers = {"Accept":"application/vnd.github+json", "User-Agent":"triton-gate-e2e-dashboard", "X-GitHub-Api-Version":"2022-11-28"}
+        headers["Accept-Encoding"] = "gzip"
         if self.token: headers["Authorization"] = "Bearer " + self.token
         data = json.dumps(payload).encode() if payload is not None else None
         if data is not None: headers["Content-Type"] = "application/json"
@@ -488,6 +490,9 @@ class GitHub:
             try:
                 self._reserve_request()
                 with urllib.request.urlopen(urllib.request.Request(target, data=data, headers=headers), timeout=45) as response:
+                    if response.headers.get("Content-Encoding", "").lower() == "gzip":
+                        with gzip.GzipFile(fileobj=response) as body:
+                            return json.load(body), dict(response.headers)
                     return json.load(response), dict(response.headers)
             except urllib.error.HTTPError as exc:
                 if exc.code in (403, 429):
@@ -506,10 +511,10 @@ class GitHub:
                 if attempt < 3:
                     time.sleep(2 ** attempt); continue
                 raise
-            except http.client.HTTPException as exc:
+            except (http.client.HTTPException, EOFError):
                 # A truncated response body (IncompleteRead) or a malformed
-                # status line is a transport failure too. It is not an OSError,
-                # so without this clause one short read aborted a whole refresh
+                # status line or a truncated gzip stream is a transport failure too.
+                # Without this clause one short read aborted a whole refresh
                 # (2026-10-31: "IncompleteRead(0 bytes read, 8889 more expected)").
                 if attempt < 3:
                     time.sleep(2 ** attempt); continue

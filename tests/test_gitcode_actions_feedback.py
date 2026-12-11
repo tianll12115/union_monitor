@@ -382,14 +382,29 @@ class CollectionTests(unittest.TestCase):
         from tempfile import TemporaryDirectory
         from monitor.publish_ubs_actions import refresh
 
-        project = {"project_id": "ubs", "repositories": [
-            {"repository_id": "gitcode:openeuler/ubs-engine"},
-        ]}
+        identity = "gitcode:openeuler/ubs-engine"
+        project = {
+            "project_id": "ubs", "repositories": [{"repository_id": identity}],
+            "window": {"time_basis": "pr_created_at", "hours": 720},
+        }
+
         def success(config, context, work):
             self.assertEqual(config["collector"], "gitcode-actions-v1")
             output = Path(work) / "ubs" / "snapshot.json"
             output.parent.mkdir()
-            output.write_text('{"collector": "gitcode-actions-v1"}', encoding="utf-8")
+            feedback = {"feedback_ms": 2000, "feedback_status": "passed", "feedback_run_id": "7",
+                        "pass_ms": 2000, "rerun": False}
+            run = {"id": "7", "status": "passed", "outcome": "passed", "number": 7,
+                   "start_ms": 1796083201000, "end_ms": 1796083202000, "jobs": [{"name": "build"}]}
+            pr = {"repository": "openeuler/ubs-engine", "number": 1, "base_branch": "master",
+                  "state": "open", "created_ms": 1796083200000, "merged_ms": None,
+                  "feedback": feedback, "runs": [run]}
+            snapshot = {
+                "schema_version": 3, "project_id": "ubs", "collector": config["collector"],
+                "collected_at": "2026-12-06T23:30:10Z", "window": context.window_for(config), "errors": [],
+                "repositories": {identity: {"meta": {"expected_prs": 1, "collected_prs": 1}, "prs": [pr]}},
+            }
+            output.write_text(json.dumps(snapshot), encoding="utf-8")
             return {"collection_status": "success", "validation_status": "passed"}
 
         with TemporaryDirectory() as temp:
@@ -409,7 +424,15 @@ class CollectionTests(unittest.TestCase):
             payload = json.loads(index.read_text("utf-8"))
             self.assertTrue(payload["actions_snapshot"])
             self.assertEqual(payload["repositories"][0]["snapshot"], "repos/ubs-engine.json")
-            self.assertTrue((web / "ubs-actions.json").is_file())
+            full = json.loads((web / "ubs-actions.json").read_text("utf-8"))
+            overview = payload["actions_overview"]
+            self.assertEqual(overview["snapshot_id"], full["snapshot_id"])
+            self.assertEqual(overview["window"], full["window"])
+            brief_pr = overview["repositories"][identity]["prs"][0]
+            full_pr = full["repositories"][identity]["prs"][0]
+            self.assertEqual(brief_pr["feedback"], full_pr["feedback"])
+            self.assertEqual(brief_pr["runs"], [dict(full_pr["runs"][0], jobs=[])])
+            self.assertEqual(full_pr["runs"][0]["jobs"], [{"name": "build"}])
 
     def test_revision_evidence_matches_historic_push_and_pr_virtual_merge(self):
         from monitor.adapters.gitcode_actions import revision_evidence
@@ -481,3 +504,162 @@ class CollectionTests(unittest.TestCase):
         self.assertTrue(summarize(1000, [result], ["gate"])["rerun"])
         self.assertEqual(normalize_run(raw, pr, evidence * 2, 21000)["status"], "unassociated")
         self.assertEqual(normalize_run(raw, pr, [], 21000)["status"], "unassociated")
+
+
+class GroupedPRObservationTests(unittest.TestCase):
+    repository = "openeuler/ubs-engine"
+    pulls = f"/api/v5/repos/{repository}/pulls"
+    actions = f"/api/v8/repos/{repository}/actions/runs"
+    start = "2026-11-01T00:00:00Z"
+    cutoff = "2026-12-03T00:00:00Z"
+    config = {"effective_at": "2026-11-27T00:00:00Z", "target_branches": ["master", "br_*"],
+              "workflow_paths": ["gate"]}
+
+    def setUp(self):
+        date = "2026-12-01T00:00:00Z"
+        self.first = [
+            dict(number=number, created_at=date, title=f"PR {number}", state=state,
+                 base={"ref": "master", "sha": "b" * 40}, head={"sha": "a" * 40},
+                 user={"login": "contributor"},
+                 merged_at=date if state == "merged" else None,
+                 closed_at=date if state in {"closed", "merged"} else None)
+            for number, state in enumerate(("open", "closed", "merged", "open", "open"), 1)
+        ]
+        self.runs = [
+            dict(workflow_run_id=f"run-{number}", pull_request_id=str(number),
+                 head_sha="a" * 40, file_path="gate", event="MR", status="COMPLETED",
+                 start_time=1796083210000, end_time=1796083220000)
+            for number in range(1, 5)
+        ]
+
+    def collect(self, refreshed, *, first=None, details=None, logs=None):
+        import json
+        from io import BytesIO
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from urllib.parse import parse_qs, urlsplit
+
+        from collect import Client
+        from monitor.adapters.gitcode_actions import collect_repository
+
+        first = self.first if first is None else first
+        details = {pr["number"]: pr for pr in self.first} if details is None else details
+        runs = {row["workflow_run_id"]: row for row in self.runs}
+        self.requests = []
+
+        def source(request, timeout):
+            url = urlsplit(request.full_url)
+            filters = parse_qs(url.query)
+            self.requests.append((url.path, filters))
+            if url.path == self.pulls:
+                grouped = filters.get("direction") == ["asc"]
+                self.assertEqual(filters["created_after"], [self.start])
+                self.assertEqual(filters["created_before"], [self.cutoff])
+                self.assertEqual(filters["state"], ["all"])
+                payload = refreshed if grouped else first
+                if isinstance(payload, Exception):
+                    raise payload
+                if isinstance(payload, list):
+                    page = int(filters["page"][0])
+                    payload = payload[(page - 1) * 100:page * 100]
+            elif url.path == self.actions:
+                payload = {"total_count": len(runs), "workflow_runs": self.runs}
+            elif url.path.startswith(self.actions + "/"):
+                payload = runs[url.path.rsplit("/", 1)[1]]
+            elif url.path.endswith("/operate_logs"):
+                payload = logs or []
+            else:
+                payload = details[int(url.path.rsplit("/", 1)[1])]
+            response = BytesIO(json.dumps(payload).encode("utf-8"))
+            response.headers = {"Content-Type": "application/json"}
+            return response
+
+        with TemporaryDirectory() as directory, patch("collect.urllib.request.urlopen", source), patch("collect.time.sleep"):
+            return collect_repository(Client(Path(directory), refresh=True), self.repository, self.config,
+                                      self.start, self.cutoff)
+
+    def test_grouped_matches_detail_snapshot_and_reduces_real_client_requests(self):
+        incomplete_list = [dict(pr, base={"ref": "master"}) for pr in self.first]
+        baseline = self.collect(self.first, first=incomplete_list)
+        individual_requests = [path for path, _ in self.requests if path.startswith(self.pulls + "/")]
+        self.assertEqual(len(individual_requests), 4)
+        count = len(self.requests)
+        actual = self.collect(list(reversed(self.first)))
+        self.assertEqual(actual, baseline)
+        self.assertEqual(actual["meta"]["expected_prs"], 5)
+        self.assertEqual(actual["prs"][-1]["runs"], [])
+        self.assertEqual(len(self.requests), count - 3)
+        self.assertEqual([filters.get("direction") for path, filters in self.requests if path == self.pulls],
+                         [None, ["asc"]])
+        self.assertFalse(any(path.startswith(self.pulls + "/") for path, _ in self.requests))
+
+    def test_missing_projection_falls_back_only_for_affected_pr(self):
+        refreshed = [dict(self.first[0], base={"ref": "master"}), *self.first[1:]]
+        snapshot = self.collect(refreshed)
+        self.assertEqual(snapshot["prs"][0]["head_sha"], self.first[0]["head"]["sha"])
+        self.assertEqual([path for path, _ in self.requests if path.startswith(self.pulls + "/")],
+                         [self.pulls + "/1"])
+        details = {1: dict(self.first[0], base={"ref": "br_changed"})}
+        with self.assertRaisesRegex(ValueError, "changed identity or base"):
+            self.collect(refreshed, details=details)
+
+    def test_single_related_pr_skips_redundant_grouped_read(self):
+        self.runs = self.runs[:1]
+        self.collect([])
+        requests = [path for path, _ in self.requests]
+        self.assertEqual(requests.count(self.pulls), 1)
+        self.assertIn(self.pulls + "/1", requests)
+
+    def test_both_directions_read_the_full_cohort_at_exact_page_size(self):
+        cohort = self.first + [dict(self.first[0], number=number) for number in range(6, 101)]
+        snapshot = self.collect(list(reversed(cohort)), first=cohort)
+        self.assertEqual([pr["number"] for pr in snapshot["prs"]], list(range(1, 101)))
+        self.assertEqual([(filters.get("direction"), filters["page"])
+                          for path, filters in self.requests if path == self.pulls],
+                         [(None, ["1"]), (None, ["2"]), (["asc"], ["1"]), (["asc"], ["2"])])
+
+    def test_grouped_observation_uses_updated_head_and_base_sha_for_note(self):
+        listed = self.first[0]
+        current = dict(listed, title="Refreshed title", head={"sha": "c" * 40},
+                       base={"ref": "master", "sha": "d" * 40})
+        merged_revision = "e" * 40
+        self.runs[0].update(event="Note", head_sha="d" * 40, stages=[{"jobs": [
+            {"id": "comment", "identifier": "associate_pr_comment", "status": "COMPLETED",
+             "start_time": 1796083211000, "end_time": 1796083212000},
+        ]}])
+        log = dict(action="commit", created_at="2026-12-01T00:00:05Z", content=(
+            f"update merge request[project id: 4, iid: 1, commit_id: {merged_revision}] virtual merging success"
+        ))
+        snapshot = self.collect([current, *self.first[1:]], logs=[log])
+        pr = snapshot["prs"][0]
+        self.assertEqual((pr["title"], pr["head_sha"]), ("Refreshed title", "c" * 40))
+        self.assertEqual(pr["runs"][0]["sha"], merged_revision)
+        self.assertEqual(pr["feedback"]["feedback_status"], "passed")
+        self.assertIn((self.pulls + "/1/operate_logs", {"page": ["1"], "per_page": ["100"]}), self.requests)
+
+    def test_changed_duplicate_missing_or_invalid_identity_rejects_collection(self):
+        original, *others = self.first
+        for refreshed, message in (
+            (others, "cohort changed"),
+            ([dict(original, number=9), *others], "cohort changed"),
+            ([dict(original, base={"ref": "br_other"}), *others], "changed identity or base"),
+            ([dict(original, created_at="2026-12-02T00:00:00Z"), *others], "changed identity or base"),
+            ([original, original, *others], "repeated"),
+            ([dict(original, number=True), *others], "invalid repository PR number"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                self.collect(refreshed)
+            self.assertFalse(any(path.startswith(self.actions + "/") for path, _ in self.requests))
+
+    def test_grouped_list_source_errors_do_not_reuse_earlier_pr_data(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+
+        with self.assertRaisesRegex(ValueError, "API 返回非列表"):
+            self.collect({"unexpected": []})
+        error = HTTPError("https://api.gitcode.com" + self.pulls, 403, "Forbidden", {}, BytesIO())
+        self.addCleanup(error.close)
+        with self.assertRaises(HTTPError) as raised:
+            self.collect(error)
+        self.assertIs(raised.exception, error)

@@ -273,7 +273,7 @@ class SyntheticTreeTests(unittest.TestCase):
 
     def test_whole_json_read_contract_rejects_missing_cache_signal_or_body_timeout(self):
         cases = [
-            ("fetch(url,{cache:'no-store',signal:controller.signal})",
+            ('fetch(url,{cache,signal:controller.signal})',
              "fetch(url,{cache:'default'})", 'json_fetch_options'),
             ('return response.json();', 'return response;', 'json_body_in_read'),
             ('await readWithTimeout(reading,label,()=>controller.abort())',

@@ -203,6 +203,36 @@ def revision_evidence(pr, logs, candidates, cutoff_ms):
     return revisions
 
 
+def _select_prs(rows, branches, start_ms, cutoff_ms):
+    from metrics import ms
+
+    selected = {}
+    for pr in rows:
+        created = ms(pr["created_at"])
+        branch = pr["base"]["ref"]
+        if start_ms <= created < cutoff_ms and any(fnmatchcase(branch, pattern) for pattern in branches):
+            number = pr["number"]
+            if type(number) is not int or number < 1:
+                raise ValueError("PR pagination has an invalid repository PR number")
+            if number in selected:
+                raise ValueError("PR pagination repeated a repository PR number")
+            selected[number] = pr
+    return selected
+
+
+def _complete_pr_projection(pr):
+    """Require the live list to carry every field consumed from PR detail."""
+    for parent, field in (("base", "sha"), ("head", "sha"), ("user", "login")):
+        value = pr.get(parent)
+        if not isinstance(value, dict) or not isinstance(value.get(field), str) or not value[field]:
+            return False
+    return (
+        all(isinstance(pr.get(field), str) for field in ("title", "state"))
+        and all(field in pr and (pr[field] is None or isinstance(pr[field], str))
+                for field in ("closed_at", "merged_at"))
+    )
+
+
 def collect_repository(client, repository, config, start, cutoff, *, workers=1):
     """Read the PR cohort independently from the Actions run population."""
     from metrics import ms
@@ -214,16 +244,9 @@ def collect_repository(client, repository, config, start, cutoff, *, workers=1):
     start_ms = max(ms(start), ms(config["effective_at"]))
     branches = set(config["target_branches"])
     workflows = set(config["workflow_paths"])
-    selected = {}
-    if start_ms < cutoff_ms:
-        for pr in client.pages(pulls, {"state": "all", "created_after": start,
-                                      "created_before": cutoff, "sort": "created"}):
-            created = ms(pr["created_at"])
-            branch = pr["base"]["ref"]
-            if start_ms <= created < cutoff_ms and any(fnmatchcase(branch, pattern) for pattern in branches):
-                if pr["number"] in selected:
-                    raise ValueError("PR pagination repeated a repository PR number")
-                selected[pr["number"]] = pr
+    filters = {"state": "all", "created_after": start, "created_before": cutoff, "sort": "created"}
+    listed = client.pages(pulls, filters) if start_ms < cutoff_ms else []
+    selected = _select_prs(listed, branches, start_ms, cutoff_ms)
 
     indexed = defaultdict(list)
     unidentified = 0
@@ -239,6 +262,22 @@ def collect_repository(client, repository, config, start, cutoff, *, workers=1):
             elif int(pr_number) in selected:
                 indexed[int(pr_number)].append(run)
 
+    # A second list costs one request per 100 rows, plus an empty page for
+    # exact multiples. A different sort direction has a distinct cache key.
+    verified = {}
+    complete = sum(_complete_pr_projection(selected[number]) for number in indexed)
+    if complete > len(listed) // 100 + 1:
+        refreshed = _select_prs(
+            client.pages(pulls, dict(filters, direction="asc")), branches, start_ms, cutoff_ms,
+        )
+        if refreshed.keys() != selected.keys():
+            raise ValueError("PR cohort changed identity or base during collection")
+        for number, pr in refreshed.items():
+            first = selected[number]
+            if pr["base"]["ref"] != first["base"]["ref"] or ms(pr["created_at"]) != ms(first["created_at"]):
+                raise ValueError(f"PR #{number} changed identity or base during collection")
+            if number in indexed and _complete_pr_projection(pr):
+                verified[number] = pr
 
     def read_record(item):
         number, pr = item
@@ -246,10 +285,13 @@ def collect_repository(client, repository, config, start, cutoff, *, workers=1):
         revisions = []
         related = indexed.get(number, ())
         if related:
-            detail = client.get(detail_url, mutable=True)
-            if detail["number"] != number or detail["base"]["ref"] != pr["base"]["ref"]:
-                raise ValueError(f"PR #{number} changed identity or base during collection")
-            pr = detail
+            if number in verified:
+                pr = verified[number]
+            else:
+                detail = client.get(detail_url, mutable=True)
+                if detail["number"] != number or detail["base"]["ref"] != pr["base"]["ref"]:
+                    raise ValueError(f"PR #{number} changed identity or base during collection")
+                pr = detail
             candidates = {entry["head_sha"] for entry in related if entry.get("head_sha")}
             head = (pr.get("head") or {}).get("sha")
             if candidates - {head}:

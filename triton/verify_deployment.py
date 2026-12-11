@@ -124,31 +124,45 @@ def verify_ubs(site, ubs_manifest, *, fetch_resource=None):
             "generated_at": manifest.get("generated_at")}
 
 
-def verify_published_manifests(site, triton_manifest, ubs_manifest, *, fetch_resource=None):
-    """The published manifests themselves must be this build's manifests."""
+def verify_published_manifests(site, triton_manifest, ubs_manifest, catalog=None, *, fetch_resource=None):
+    """Compare the published manifests and any supplied catalog against this build."""
     fetch_resource = fetch_resource if fetch_resource is not None else fetch
+    manifests = {"triton-manifest.json": triton_manifest, "ubs-manifest.json": ubs_manifest}
+    expected_paths = manifests.copy()
+    if catalog is not None:
+        expected_paths["catalog.json"] = catalog
+    verified = {}
     problems = []
-    for rel, path in (("triton-manifest.json", triton_manifest), ("ubs-manifest.json", ubs_manifest)):
+    for rel, path in expected_paths.items():
         url = site.rstrip("/") + "/data/" + rel
-        actual = sha256_bytes(fetch_resource(url))
+        try:
+            actual = sha256_bytes(fetch_resource(url))
+        except OSError as error:
+            problems.append(f"{rel} at {url}: cannot fetch published file ({error})")
+            continue
         expected = sha256_bytes(path.read_bytes())
         if actual != expected:
-            problems.append(f"{rel} at {url}: published manifest sha256 {actual} differs from this build's {expected}")
+            problems.append(f"{rel} at {url}: published sha256 {actual} differs from this build's {expected}")
+        else:
+            verified[rel] = {"file": rel, "url": url, "sha256": actual}
     if problems:
         raise DeploymentMismatch("; ".join(problems))
-    return {"published_manifests": ["triton-manifest.json", "ubs-manifest.json"]}
+    receipt = {"published_manifests": list(manifests)}
+    if catalog is not None:
+        receipt["catalog"] = verified["catalog.json"]
+    return receipt
 
 
-def check_all(site, triton_manifest, ubs_manifest, *, fetch_resource=None):
+def check_all(site, triton_manifest, ubs_manifest, *, catalog=None, fetch_resource=None):
     """Run every verifier, allowing at most eight requests in flight.
 
-    An injected fetch function may be called concurrently. Transient fetch
-    errors propagate, and mismatches accumulate in verifier order.
+    An injected fetch function may be called concurrently. Reported mismatches
+    accumulate in verifier order.
     """
     checks = (
         ("triton", verify_triton, (triton_manifest,)),
         ("ubs", verify_ubs, (ubs_manifest,)),
-        ("manifests", verify_published_manifests, (triton_manifest, ubs_manifest)),
+        ("manifests", verify_published_manifests, (triton_manifest, ubs_manifest, catalog)),
     )
     problems, records = [], {}
     with ThreadPoolExecutor(max_workers=len(checks)) as pool:
@@ -167,6 +181,9 @@ def record_success(site, records):
               "workflow": os.environ.get("GITHUB_WORKFLOW"), "site": site.rstrip("/"),
               "verified_at": datetime.now(timezone.utc).isoformat(),
               "triton": records.get("triton"), "ubs": records.get("ubs")}
+    catalog = records.get("manifests", {}).get("catalog")
+    if catalog is not None:
+        record["catalog"] = catalog
     print("[verify-deployment] PASS " + json.dumps(record, ensure_ascii=False), flush=True)
     write_summary(success_markdown(record))
     return record
@@ -183,6 +200,9 @@ def success_markdown(record):
     if triton.get('qualifications'):
         qualification = triton['qualifications']
         lines.append(f"- Triton 指标资格：{qualification['url']} 逐字节指纹 `{qualification['sha256']}`")
+    if record.get("catalog"):
+        catalog = record["catalog"]
+        lines.append(f"- 项目目录：{catalog['url']} 逐字节指纹 `{catalog['sha256']}`")
     return "\n".join(lines) + "\n"
 
 
@@ -204,12 +224,12 @@ def write_summary(markdown):
             handle.write(markdown + "\n")
 
 
-def run(site, triton_manifest, ubs_manifest):
+def run(site, triton_manifest, ubs_manifest, *, catalog=None):
     """Verify until consistent or retries run out; return the success record (REQ-022 AC04)."""
     problems = []
     for attempt in range(1, RETRIES + 1):
         try:
-            records, problems = check_all(site, triton_manifest, ubs_manifest)
+            records, problems = check_all(site, triton_manifest, ubs_manifest, catalog=catalog)
         except Exception as error:  # network/parse failures retry like mismatches
             problems = [f"verification error: {error!r}"]
         if not problems:
@@ -226,15 +246,16 @@ def main():
     parser.add_argument("url", help="published site base URL, e.g. https://user.github.io/repo")
     parser.add_argument("--triton-manifest", default="web/data/triton-manifest.json")
     parser.add_argument("--ubs-manifest", default="web/data/ubs-manifest.json")
+    parser.add_argument("--catalog", type=Path, help="this build's staged catalog.json")
     args = parser.parse_args()
     triton_manifest, ubs_manifest = Path(args.triton_manifest), Path(args.ubs_manifest)
-    for manifest in (triton_manifest, ubs_manifest):
-        if not manifest.is_file():
-            print(f"::error::[verify-deployment] manifest missing: {manifest} "
+    for kind, path in (("manifest", triton_manifest), ("manifest", ubs_manifest), ("catalog", args.catalog)):
+        if path is not None and not path.is_file():
+            print(f"::error::[verify-deployment] {kind} missing: {path} "
                   "— cannot verify without this build's baseline", flush=True)
             return 1
     try:
-        run(args.url, triton_manifest, ubs_manifest)
+        run(args.url, triton_manifest, ubs_manifest, catalog=args.catalog)
     except DeploymentMismatch:
         return 1  # details already reported via ::error:: and the run summary
     return 0

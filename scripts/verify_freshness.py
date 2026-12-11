@@ -213,7 +213,7 @@ APP_CONTRACTS = [
     ('http_error', "throw Error(label+' HTTP '+response.status)"),
     ('payload_invalid', "throw Error('Triton 数据格式无效')"),
     ('stale_guard', 'reloadGate.isCurrent(gen)'),
-    ('fetch_no_store', "fetch(url,{cache:'no-store',signal:controller.signal})"),
+    ('fetch_revalidate_or_force', "const cache=manual?'reload':'no-cache';"),
 ]
 
 CORE_CONTRACTS = [

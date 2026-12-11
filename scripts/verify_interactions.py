@@ -497,8 +497,8 @@ STYLE_CONTRACTS = [
 
 APP_CONTRACTS = [
     ('triton_mount', 'window.TritonView.render(window.tritonPayload,el)'),
-    ('triton_fetch', "readJSON('data/triton.json','Triton 数据')"),
-    ('json_fetch_options', "fetch(url,{cache:'no-store',signal:controller.signal})"),
+    ('triton_fetch', "readJSON('data/triton.json','Triton 数据',cache)"),
+    ('json_fetch_options', 'fetch(url,{cache,signal:controller.signal})'),
     ('json_body_in_read', 'return response.json();'),
     ('json_full_read_timeout', 'await readWithTimeout(reading,label,()=>controller.abort())'),
     ('view_switch',

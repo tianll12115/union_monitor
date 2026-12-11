@@ -1,3 +1,6 @@
 # Git hooks must also run after a Windows checkout.
 .githooks/* text eol=lf
 *.sh text eol=lf
+
+# Preserve the frozen audit fixture byte for byte.
+tests/fixtures/triton-audit-freeze.json -text

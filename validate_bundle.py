@@ -41,8 +41,11 @@ Modes:
 import argparse
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
+
+from monitor.publish_ubs_actions import overview_snapshot
 
 from repository_store import atomic_write
 
@@ -125,11 +128,20 @@ def bundle_targets(web, index):
 def valid_actions_snapshot(payload, index):
     """Check the Actions snapshot identity, repository scope, and collection outcome."""
     expected_repos = {'gitcode:' + entry['repository'] for entry in index['repositories']}
-    return (isinstance(payload, dict) and payload.get('project_id') == 'ubs'
-            and payload.get('collector') == 'gitcode-actions-v1'
-            and payload.get('errors') == []
-            and isinstance(payload.get('repositories'), dict)
-            and set(payload['repositories']) == expected_repos)
+    complete = (isinstance(payload, dict) and payload.get('project_id') == 'ubs'
+                and payload.get('collector') == 'gitcode-actions-v1'
+                and payload.get('errors') == []
+                and isinstance(payload.get('repositories'), dict)
+                and set(payload['repositories']) == expected_repos)
+    if not complete or 'actions_overview' not in index:
+        return complete
+    if not re.fullmatch(r'[a-f0-9]{64}', str(payload.get('snapshot_id'))):
+        return False
+    try:
+        return index['actions_overview'] == overview_snapshot(payload)
+    except (AttributeError, KeyError, TypeError):
+        return False
+
 
 
 def verify(root, new_version=False):

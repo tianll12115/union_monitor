@@ -5,6 +5,25 @@
    numeric input used for computation. Values in milliseconds. */
 (function (root) {
   const MIN = 60000;
+  const numberFormats = [0, 1, 2, 3].map(digits => new Intl.NumberFormat('zh-CN', {
+    minimumFractionDigits: digits, maximumFractionDigits: digits,
+  }));
+  const dateFields = { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' };
+  const dayFormat = new Intl.DateTimeFormat('sv-SE', dateFields);
+  const timestampFormat = new Intl.DateTimeFormat('sv-SE', {
+    ...dateFields, hour: '2-digit', minute: '2-digit', second: '2-digit',
+  });
+
+  function number(value, digits = 2) {
+    return value == null ? '—' : numberFormats[digits].format(Number(value));
+  }
+
+  function shanghaiDate(ms, short = false) {
+    if (!ms) return '—';
+    const date = new Date(ms);
+    if (!Number.isFinite(+date)) return 'Invalid Date';
+    return (short ? dayFormat : timestampFormat).format(date);
+  }
 
   /* Complete terminal or real zero vs. unknown vs. small non-zero. */
   function minutes(ms) {
@@ -21,7 +40,7 @@
     if (ms == null || !Number.isFinite(ms) || ms < 0) return '—';
     if (ms === 0) return '0.00';
     if (ms < MIN * 0.01) return '<0.01';
-    return Number(ms / MIN).toLocaleString('zh-CN', { maximumFractionDigits: 2, minimumFractionDigits: 2 });
+    return number(ms / MIN);
   }
 
   /* Unknown with the reason attached, never drawn as a zero point. */
@@ -56,7 +75,7 @@
     return 'P90 ' + minutes(ms) + ' · n=' + n + (n <= 1 ? ' · 样本不足' : '');
   }
 
-  const api = { minutes, minutesValue, missing, withReason, observed, approximate, exact, p90 };
+  const api = { minutes, minutesValue, missing, withReason, observed, approximate, exact, p90, number, shanghaiDate };
   if (typeof module !== 'undefined') module.exports = api;
   else root.Units = api;
 })(typeof window !== 'undefined' ? window : globalThis);

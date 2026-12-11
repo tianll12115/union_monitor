@@ -9,6 +9,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import patch
 
 import triton.dashboard as dashboard
@@ -83,6 +84,7 @@ class GitHubRetryTests(unittest.TestCase):
             data, headers = gh.get("/repos/x/actions/runs")
 
         self.assertEqual(calls["n"], 3)
+        self.assertEqual(gh.calls, 3)
         self.assertEqual(data, {"ok": True})
 
     def test_transient_urlerror_exhausts_retries_then_raises(self):
@@ -401,6 +403,28 @@ class RunWindowTests(unittest.TestCase):
 
 
 class CollectWindowTests(unittest.TestCase):
+    def test_collect_fetches_independent_jobs_concurrently_and_keeps_discovery_order(self):
+        rows = [
+            {"id": ident, "run_attempt": 1, "event": "push", "head_sha": f"sha{ident}",
+             "created_at": "2026-09-27T12:00:00Z", "status": "completed",
+             "updated_at": "2026-09-27T12:10:00Z"}
+            for ident in (2, 1)
+        ]
+        gate = Barrier(len(rows), timeout=5)
+
+        def get(api, relative):
+            if "/jobs?" not in relative:
+                return {"total_count": len(rows), "workflow_runs": rows}, {}
+            ident = int(relative.split("/")[3])
+            gate.wait()
+            return {"total_count": 1, "jobs": [{"id": ident, "name": "build"}]}, {}
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(GitHub, "get", get), \
+                patch("triton.dashboard.EVIDENCE", Path(temp)):
+            collect(hours=72, as_of="2026-09-28T12:00:00Z")
+            enriched = json.loads((Path(temp) / "enriched-runs.json").read_bytes())
+        self.assertEqual([(row["id"], row["jobs"][0]["id"]) for row in enriched], [(2, 2), (1, 1)])
+
     def test_collect_window_ends_at_discovery_cutoff_and_discloses_observation(self):
         from triton.quality import validate
         clock = [dt("2026-09-28T12:00:00Z")]
@@ -506,6 +530,9 @@ class CollectWindowTests(unittest.TestCase):
                 patch("triton.dashboard.EVIDENCE", Path(temp)):
             payload = collect(hours=72)
             raw = json.loads((Path(temp) / "enriched-runs.json").read_text(encoding="utf-8"))
+            job_evidence = json.loads((Path(temp) / "jobs" / "1-1.json").read_text(encoding="utf-8"))
+            self.assertEqual(job_evidence, raw[0]["jobs"])
+            self.assertEqual(job_evidence[0]["status"], "completed")
             self.assertTrue(validate(raw, payload)["passed"])
             batch = payload["batches"][0]
             # The run was in flight at discovery but finished during collection:

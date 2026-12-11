@@ -35,9 +35,10 @@ test('P-004: searchPRs matches number/title/author/sha and ignores empty query',
 });
 
 test('P-004: app.js drives KPI/trend from analysisSet and only the list from search', () => {
-  assert.match(app, /const f=readFilters\(\),analysisSet=Metrics\.filterPRs\(snapshot\.prs,\{state:''\}\),listSet=Metrics\.filterPRs\(analysisSet,f\)/);
-  assert.match(app, /filtered=Metrics\.sortPRs\(Metrics\.searchPRs\(listSet,f\.query\),prSort,snapshot\?\.meta\?\.end_ms,listMetric\)/);
-  assert.match(app, /batchList=entity==='batches'\?buildBatchList\(listSet,f\.query\):\[\]/);
+  assert.match(app, /const f=readFilters\(\),analysisSet=snapshot\.prs/);
+  assert.match(app, /const listSet=Metrics\.filterPRs\(source\.prs,\{state\}\)/);
+  assert.match(app, /filtered:Metrics\.sortPRs\(Metrics\.searchPRs\(listSet,query\),prSort,source\.meta\?\.end_ms,listMetric\)/);
+  assert.match(app, /batchList:entity==='batches'\?buildBatchList\(source,listSet,query,sort\):\[\]/);
   assert.match(app, /\$\('kpis'\)\.innerHTML=kpiHTML\(analysisSet\)/);
   assert.match(app, /drawTrend\(analysisSet\)/);
   assert.match(app, /const pct=analysisSet\.length\?s\.e2e\.n\/analysisSet\.length/);

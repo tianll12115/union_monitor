@@ -1,6 +1,8 @@
 """Calculate PR feedback from verified GitCode Actions runs."""
 
+from bisect import bisect_left
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatchcase
 from urllib.parse import urlencode
 
@@ -142,11 +144,17 @@ def normalize_run(raw, pr, revisions, cutoff_ms, *, required_jobs=()):
 def action_pages(client, path, filters=None):
     """Require a complete, duplicate-free listing before trusting an empty scope."""
     seen = set()
+    expected = None
     for page in range(1, 1001):
         query = urlencode(dict(filters or {}, per_page=100, page=page))
         payload = client.get(f"{path}?{query}", mutable=True)
-        rows = payload["workflow_runs"]
-        total = payload["total_count"]
+        rows = payload.get("workflow_runs")
+        total = payload.get("total_count")
+        if not isinstance(rows, list):
+            raise ValueError("Actions pagination has no usable workflow_runs array")
+        if type(total) is not int or total < 0 or (expected is not None and total != expected):
+            raise ValueError("Actions pagination reported an invalid or changing total_count")
+        expected = total
         for row in rows:
             run_id = row["workflow_run_id"]
             if run_id in seen:
@@ -165,33 +173,37 @@ def revision_evidence(pr, logs, candidates, cutoff_ms):
     import re
     from metrics import extract_events, ms
 
-    logs = [log for log in logs if ms(log.get("created_at")) is not None
-            and ms(log["created_at"]) <= cutoff_ms]
+    logs = [(log, timestamp) for log in logs
+            if (timestamp := ms(log.get("created_at"))) is not None and timestamp <= cutoff_ms]
+    candidates = sorted(set(candidates))
     revisions = []
-    for event in extract_events(pr, logs, []):
+    for event in extract_events(pr, (log for log, _ in logs), []):
         sha = event.get("sha")
         if not sha:
             continue
-        matches = {candidate for candidate in candidates if candidate.startswith(sha)}
+        index = bisect_left(candidates, sha)
+        match = candidates[index] if index < len(candidates) and candidates[index].startswith(sha) else None
+        ambiguous = index + 1 < len(candidates) and candidates[index + 1].startswith(sha)
         if len(sha) == 40:
-            matches.add(sha)
-        if len(matches) == 1:
-            revisions.append({"sha": matches.pop(), "time_ms": event["time_ms"]})
+            ambiguous = ambiguous or (match is not None and match != sha)
+            match = sha
+        if match is not None and not ambiguous:
+            revisions.append({"sha": match, "time_ms": event["time_ms"]})
     virtual_merge = re.compile(
         r"^(?:create|update) merge request\[project id:\s*\d+,\s*iid:\s*(\d+),"
         r"\s*commit_id:\s*([0-9a-f]{40})\][, ]+virtual merging success$",
         re.IGNORECASE,
     )
-    for log in logs:
+    for log, timestamp in logs:
         match = virtual_merge.fullmatch(log.get("content") or "")
         if log.get("action") == "commit" and match and int(match[1]) == pr["number"]:
             revisions.append({
-                "sha": match[2].lower(), "time_ms": ms(log["created_at"]), "source": "virtual_merge",
+                "sha": match[2].lower(), "time_ms": timestamp, "source": "virtual_merge",
             })
     return revisions
 
 
-def collect_repository(client, repository, config, start, cutoff):
+def collect_repository(client, repository, config, start, cutoff, *, workers=1):
     """Read the PR cohort independently from the Actions run population."""
     from metrics import ms
 
@@ -228,11 +240,11 @@ def collect_repository(client, repository, config, start, cutoff):
                 indexed[int(pr_number)].append(run)
 
 
-    records = []
-    for number, pr in sorted(selected.items()):
+    def read_record(item):
+        number, pr = item
         detail_url = f"{pulls}/{number}"
         revisions = []
-        related = indexed[number]
+        related = indexed.get(number, ())
         if related:
             detail = client.get(detail_url, mutable=True)
             if detail["number"] != number or detail["base"]["ref"] != pr["base"]["ref"]:
@@ -257,18 +269,28 @@ def collect_repository(client, repository, config, start, cutoff):
             normalized.append(normalize_run(raw, pr, revisions, cutoff_ms, required_jobs=required_jobs))
 
         # Historical workflow paths represent successive implementations of the same gate.
-        feedback = summarize(
-            ms(pr["created_at"]), [dict(run, workflow="pr-gate") for run in normalized], ["pr-gate"],
-        )
-        records.append({
+        created = ms(pr["created_at"])
+        feedback = summarize(created, [dict(run, workflow="pr-gate") for run in normalized], ["pr-gate"])
+        return {
             "number": number, "title": pr["title"], "state": pr["state"],
             "repository": repository, "base_branch": pr["base"]["ref"],
-            "created_ms": ms(pr["created_at"]), "url": f"https://gitcode.com/{repository}/pull/{number}",
+            "created_ms": created, "url": f"https://gitcode.com/{repository}/pull/{number}",
             "author": (pr.get("user") or {}).get("login"),
             "head_sha": (pr.get("head") or {}).get("sha"),
             "merged_ms": ms(pr.get("merged_at")), "closed_ms": ms(pr.get("closed_at")),
             "feedback": feedback, "runs": normalized,
-        })
+        }
+
+    # All workers use one Client, which bounds the aggregate request rate.
+    # Submit one bounded group at a time so a failed record stops further PRs.
+    ordered = sorted(selected.items())
+    if workers > 1 and len(ordered) > 1:
+        records = []
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for offset in range(0, len(ordered), workers):
+                records.extend(pool.map(read_record, ordered[offset:offset + workers]))
+    else:
+        records = list(map(read_record, ordered))
 
     return {
         "meta": {
@@ -334,7 +356,7 @@ def collect(project, context, work_dir, *, runner=None, now=None):
                 snapshot = collect_repository(
                     Client(Path(raw), refresh=True, gitcode_token=environ.get("GITCODE_TOKEN")),
                     slug, dict(configs[slug], target_branches=repository["target_branches"]),
-                    window["start_at"], window["end_at"],
+                    window["start_at"], window["end_at"], workers=4,
                 )
             snapshot["meta"]["collected_at"] = (now or _default_now)()
             return snapshot

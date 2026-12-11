@@ -63,6 +63,12 @@ test('circleMark exposes the dot and true anchor as data attributes', () => {
   assert.match(mark, /transform="translate\(30 40\)"/);
 });
 
+test('scatter mark embeds normalized result and theme color at creation', () => {
+  const mark = circleMark({ status: 'cancelled' }, 30, 40, 0, 'var(--warn)', 'npu', null, 'cancelled');
+  assert.equal((mark.match(/data-result="cancelled"/g) || []).length, 2);
+  assert.match(mark, /class="dot"[^>]+style="fill:var\(--warn\)"/);
+});
+
 test('chartStats measures completed batches and keeps a readable empty scale', () => {
   const stats = chartStats([
     { duration_seconds: 600, status: 'success' },
@@ -76,6 +82,28 @@ test('chartStats measures completed batches and keeps a readable empty scale', (
   assert.equal(stats.count, 2, 'sample count should only include completed batches');
   assert.equal(chartStats([]).max, 300, 'empty ranges should keep a small readable scale');
   assert.equal(chartStats([]).average, null, 'empty ranges should not invent an average');
+});
+
+test('chart statistics stay available beyond the maximum JavaScript argument count', () => {
+  const rows = Array(150_000).fill({ status: 'success', duration_seconds: 0, npu_queue_seconds: 10 });
+  rows.push({ status: 'running', duration_seconds: 300, npu_queue_seconds: 15 });
+  assert.deepEqual(chartStats(rows), { max: 300, p90: 0, p50: 0, average: 0, count: 150_000 });
+  assert.deepEqual(chartStats(rows, 'npu'), { max: 15, p90: 10, p50: 10, average: 10, count: 150_000 });
+});
+
+test('scatter overlap index preserves hit radius and chart order across cell borders', () => {
+  const { indexOverlap, overlapIndices } = require('../web/triton-core.js');
+  const points = [
+    { i: 81, x: 7.5, y: 7.9 }, { i: 28, x: 8.5, y: 8.2 },
+    { i: 91, x: 0, y: 7.9 }, { i: 10, x: 7.5, y: 15.9 },
+    { i: 55, x: 7.5, y: 7.9 }, { i: 14, x: -0.1, y: 7.9 },
+    { i: 3, x: Infinity, y: 8 }, { i: 72, x: 7.5, y: NaN },
+  ];
+  const byPosition = indexOverlap(points);
+  for (const [x, y] of [[7.5, 7.9], [8, 8], [-0.1, 7.9], [300, 250], [NaN, 0], [0, Infinity]]) {
+    assert.deepEqual(byPosition(x, y), overlapIndices(points, x, y));
+  }
+  assert.deepEqual(byPosition(7.5, 7.9), [81, 28, 91, 55, 14]);
 });
 
 test('filterBranches and dashboardStats aggregate branch-filtered rows', () => {

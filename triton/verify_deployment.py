@@ -6,6 +6,7 @@ import os
 import re
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from .quality import fingerprint
 
 RETRIES = 8
 RETRY_SLEEP = 20
+UBS_FETCH_WORKERS = 6
 
 
 class DeploymentMismatch(RuntimeError):
@@ -29,11 +31,12 @@ def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def verify_triton(site, triton_manifest):
+def verify_triton(site, triton_manifest, *, fetch_resource=None):
     """The page loads /data/triton.json at runtime — verify that real entry, not embedded HTML (REQ-022 AC02)."""
+    fetch_resource = fetch_resource if fetch_resource is not None else fetch
     manifest = json.loads(triton_manifest.read_text(encoding="utf-8"))
     url = site.rstrip("/") + "/data/triton.json"
-    payload = json.loads(fetch(url).decode("utf-8"))
+    payload = json.loads(fetch_resource(url).decode("utf-8"))
     if fingerprint(payload) != manifest["sha256"]:
         raise DeploymentMismatch(
             f"triton.json at {url}: published data differs from this build (expected fingerprint {manifest['sha256']})")
@@ -47,7 +50,7 @@ def verify_triton(site, triton_manifest):
         if filename != 'triton-qualifications-v1.json' or not isinstance(expected, str) or not re.fullmatch(r'[0-9a-f]{64}', expected):
             raise DeploymentMismatch('qualifications manifest filename or sha256 is invalid')
         qualification_url = site.rstrip('/') + '/data/' + filename
-        actual = sha256_bytes(fetch(qualification_url))
+        actual = sha256_bytes(fetch_resource(qualification_url))
         if actual != expected:
             raise DeploymentMismatch(f'{filename} at {qualification_url}: published sha256 {actual}, this build recorded {expected}')
         record['qualifications'] = {'file': filename, 'url': qualification_url, 'sha256': expected}
@@ -80,9 +83,10 @@ def _required_files_from_index(index_bytes, url):
     return required, []
 
 
-def verify_ubs(site, ubs_manifest):
+def verify_ubs(site, ubs_manifest, *, fetch_resource=None):
     """The published index, every manifest-recorded file and every snapshot the
     published index references must match this build (REQ-022 AC01)."""
+    fetch_resource = fetch_resource if fetch_resource is not None else fetch
     manifest = json.loads(ubs_manifest.read_text(encoding="utf-8"))
     files = manifest.get("files")
     if not isinstance(files, dict) or not files:
@@ -94,32 +98,39 @@ def verify_ubs(site, ubs_manifest):
             f"{ubs_manifest} is internally inconsistent: fingerprint {recorded_fingerprint} does not "
             f"match its own files table ({table_fingerprint}) — truncated or tampered manifest")
     base = site.rstrip("/") + "/data/"
-    required, problems = _required_files_from_index(fetch(base + "repositories.json"),
-                                                    base + "repositories.json")
+    index_url = base + "repositories.json"
+    index_bytes = fetch_resource(index_url)
+    required, problems = _required_files_from_index(index_bytes, index_url)
+
+    def digest_file(rel):
+        raw = index_bytes if rel == "repositories.json" else fetch_resource(base + rel)
+        return rel, sha256_bytes(raw)
+
     checked = []
-    for rel in sorted(set(files) | required):
-        url = base + rel
-        actual = sha256_bytes(fetch(url))
-        digest = files.get(rel)
-        if digest is None:
-            problems.append(f"{rel} at {url}: required by the published index "
-                            "but absent from this build's manifest")
-        elif actual != digest:
-            problems.append(f"{rel} at {url}: published sha256 {actual}, this build recorded {digest}")
-        else:
-            checked.append({"file": rel, "url": url, "sha256": digest})
+    with ThreadPoolExecutor(max_workers=UBS_FETCH_WORKERS) as pool:
+        for rel, actual in pool.map(digest_file, sorted(set(files) | required)):
+            url = base + rel
+            digest = files.get(rel)
+            if digest is None:
+                problems.append(f"{rel} at {url}: required by the published index "
+                                "but absent from this build's manifest")
+            elif actual != digest:
+                problems.append(f"{rel} at {url}: published sha256 {actual}, this build recorded {digest}")
+            else:
+                checked.append({"file": rel, "url": url, "sha256": digest})
     if problems:
         raise DeploymentMismatch("; ".join(problems))
     return {"files": checked, "file_count": len(checked), "fingerprint": recorded_fingerprint,
             "generated_at": manifest.get("generated_at")}
 
 
-def verify_published_manifests(site, triton_manifest, ubs_manifest):
+def verify_published_manifests(site, triton_manifest, ubs_manifest, *, fetch_resource=None):
     """The published manifests themselves must be this build's manifests."""
+    fetch_resource = fetch_resource if fetch_resource is not None else fetch
     problems = []
     for rel, path in (("triton-manifest.json", triton_manifest), ("ubs-manifest.json", ubs_manifest)):
         url = site.rstrip("/") + "/data/" + rel
-        actual = sha256_bytes(fetch(url))
+        actual = sha256_bytes(fetch_resource(url))
         expected = sha256_bytes(path.read_bytes())
         if actual != expected:
             problems.append(f"{rel} at {url}: published manifest sha256 {actual} differs from this build's {expected}")
@@ -128,19 +139,26 @@ def verify_published_manifests(site, triton_manifest, ubs_manifest):
     return {"published_manifests": ["triton-manifest.json", "ubs-manifest.json"]}
 
 
-def check_all(site, triton_manifest, ubs_manifest):
-    """Run every verifier; transient fetch errors propagate, mismatches accumulate with file names."""
+def check_all(site, triton_manifest, ubs_manifest, *, fetch_resource=None):
+    """Run every verifier, allowing at most eight requests in flight.
+
+    An injected fetch function may be called concurrently. Transient fetch
+    errors propagate, and mismatches accumulate in verifier order.
+    """
     checks = (
         ("triton", verify_triton, (triton_manifest,)),
         ("ubs", verify_ubs, (ubs_manifest,)),
         ("manifests", verify_published_manifests, (triton_manifest, ubs_manifest)),
     )
     problems, records = [], {}
-    for name, verify, arguments in checks:
-        try:
-            records[name] = verify(site, *arguments)
-        except DeploymentMismatch as error:
-            problems.extend(str(error).split("; "))
+    with ThreadPoolExecutor(max_workers=len(checks)) as pool:
+        pending = {name: pool.submit(verify, site, *arguments, fetch_resource=fetch_resource)
+                   for name, verify, arguments in checks}
+        for name, result in pending.items():
+            try:
+                records[name] = result.result()
+            except DeploymentMismatch as error:
+                problems.extend(str(error).split("; "))
     return records, problems
 
 

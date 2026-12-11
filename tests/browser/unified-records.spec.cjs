@@ -102,6 +102,33 @@ test('changing page length resets to page 1', async ({ page }) => {
   await expect(page.locator('#pageInfo')).toContainText('1 /');
 });
 
+test('paging shares the ordered UBS selection and refreshing reads the new snapshot', async ({ page }) => {
+  const fixture = require('../fixtures/minimal/repos/ubs-engine.json');
+  let refreshed = false;
+  await page.route('**/data/repos/ubs-engine.json', route => route.fulfill({json: refreshed
+    ? {...fixture, prs: fixture.prs.map(pr => ({...pr, title: 'refreshed ' + pr.title}))}
+    : fixture}));
+  await readyRepo(page);
+  await expect(page.locator('#prRows tr[data-pr]').first()).toBeVisible();
+  await page.evaluate(() => {
+    window.sortCalls = 0;
+    const sortPRs = Metrics.sortPRs;
+    Metrics.sortPRs = (...args) => { window.sortCalls++; return sortPRs(...args); };
+  });
+  await page.locator('#next').click();
+  await expect(page.locator('#pageInfo')).toContainText('2 /');
+  await page.locator('#pageSize').selectOption('30');
+  await expect(page.locator('#pageInfo')).toContainText('1 /');
+  expect(await page.evaluate(() => window.sortCalls)).toBe(0);
+
+  await page.locator('#sort').selectOption('submitted');
+  expect(await page.evaluate(() => window.sortCalls)).toBe(1);
+  refreshed = true;
+  await page.locator('#reload').click();
+  await expect(page.locator('#prRows tr[data-pr]').first()).toContainText('refreshed');
+  expect(await page.evaluate(() => window.sortCalls)).toBe(2);
+});
+
 test('records default to PR and the entity toggle switches to execution batch', async ({ page }) => {
   await readyRepo(page);
   // Default entity is one PR per row (UAR-001).

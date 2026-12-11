@@ -67,17 +67,31 @@
   function sortRecords(records, key, dir) {
     const field = SORT_KEYS[key] || key;
     const sign = dir === 'asc' ? 1 : -1;
-    const arr = (Array.isArray(records) ? records : []).slice();
-    arr.sort(function (a, b) {
-      const av = numericValue(a[field]);
-      const bv = numericValue(b[field]);
+    const rows = (Array.isArray(records) ? records : []).map(record => ({ record, value: numericValue(record[field]) }));
+    rows.sort(function (a, b) {
+      const av = a.value;
+      const bv = b.value;
       const aUnknown = av == null;
       const bUnknown = bv == null;
       if (aUnknown !== bUnknown) return aUnknown ? 1 : -1; // unknown last, any dir
       if (!aUnknown && av !== bv) return (av > bv ? 1 : -1) * sign;
-      return identity(a).localeCompare(identity(b));       // stable identity tie-break
+      return identity(a.record).localeCompare(identity(b.record)); // stable identity tie-break
     });
-    return arr;
+    return rows.map(row => row.record);
+  }
+
+  // Hold only the latest selection. Snapshot objects are replaced on refresh,
+  // so paging can share the sorted rows without retaining old snapshots.
+  function cacheSelection(build) {
+    let previous = null;
+    let selection;
+    return (...keys) => {
+      if (!previous || previous.length !== keys.length || keys.some((key, i) => key !== previous[i])) {
+        selection = build(...keys);
+        previous = keys;
+      }
+      return selection;
+    };
   }
 
   function paginate(records, page, pageSize) {
@@ -191,6 +205,7 @@
     numericValue,
     duration,
     sortRecords,
+    cacheSelection,
     paginate,
     mergePages,
     ubsBatchRecords,

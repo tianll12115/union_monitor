@@ -12,7 +12,7 @@ class ReadmeContractTests(unittest.TestCase):
 
     def test_public_entry_is_the_merged_site_with_project_routes(self):
         for route in ("#workbench", "#ubs", "#triton"):
-            self.assertTrue("https://tianli-backkom.github.io/union_monitor/" + route in self.readme,
+            self.assertTrue("https://tianll12115.github.io/union_monitor/" + route in self.readme,
                             f"missing public project entry: {route}")
         self.assertNotIn("https://<user>.github.io/<repo>/", self.readme)
 

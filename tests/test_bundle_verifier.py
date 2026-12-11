@@ -1,3 +1,6 @@
+from contextlib import redirect_stdout
+import hashlib
+from io import StringIO
 import json
 import re
 import shutil
@@ -6,6 +9,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import validate_bundle
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'validate_bundle.py'
@@ -52,6 +58,12 @@ def run_verifier(root, *flags):
     return proc.returncode, proc.stdout + proc.stderr
 
 
+def verify_in_process(root):
+    with redirect_stdout(StringIO()) as output:
+        fingerprint, _, _, errors = validate_bundle.verify(root)
+    return int(fingerprint is None or errors > 0), output.getvalue()
+
+
 def fingerprint_of(output):
     match = re.search(r'fingerprint=sha256:[0-9a-f]{64}', output)
     return match.group(0) if match else None
@@ -88,6 +100,52 @@ class BundleVerifierTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn('[ubs-bundle] ok', out)
         self.assertTrue(fingerprint_of(out), out)
+
+    def test_validates_and_hashes_the_same_index_and_snapshot_bytes(self):
+        write_bundle(self.tmp)
+        web = self.tmp / 'web' / 'data'
+        watched = {web / 'repositories.json', web / 'repos' / 'ubs-comm.json'}
+        reads = dict.fromkeys(watched, 0)
+        original = Path.read_bytes
+
+        def read(path):
+            if path in watched:
+                reads[path] += 1
+                if reads[path] > 1:
+                    return b'{"changed": true}'
+            return original(path)
+
+        with patch.object(Path, 'read_bytes', read):
+            fingerprint, digests, _, errors = validate_bundle.verify(self.tmp)
+        self.assertEqual(errors, 0)
+        for path in watched:
+            self.assertEqual(reads[path], 1)
+            self.assertEqual(dict(digests)[path.relative_to(web).as_posix()],
+                             hashlib.sha256(original(path)).hexdigest())
+
+        validate_bundle.write_manifest(web, digests, fingerprint)
+        self.assertEqual(validate_bundle.verify(self.tmp)[-2:], ('verified', 0))
+
+    def test_invalid_repository_metadata_reports_the_invalid_snapshot(self):
+        write_bundle(self.tmp)
+        payload = self.tmp / 'web' / 'data' / 'repos' / 'ubs-comm.json'
+        payload.write_text('{"meta": null}', 'utf-8')
+        code, output = run_verifier(self.tmp)
+        self.assertEqual(code, 1, output)
+        self.assertIn('ubs-comm.json', output)
+        self.assertIn('belongs to None', output)
+        self.assertNotIn('Traceback', output)
+
+    def test_unreadable_mirrored_compat_file_reports_bundle_failure(self):
+        write_bundle(self.tmp)
+        mirror = self.tmp / 'data' / 'snapshot.json'
+        mirror.unlink()
+        mirror.mkdir()
+        code, output = verify_in_process(self.tmp)
+        self.assertEqual(code, 1, output)
+        self.assertIn('cannot read mirror', output)
+        self.assertIn('cannot compare compat and engine snapshots', output)
+        self.assertNotIn('Traceback', output)
 
     def test_write_manifest_then_plain_run_verifies(self):
         write_bundle(self.tmp)
@@ -149,11 +207,12 @@ class BundleVerifierTests(unittest.TestCase):
     def test_mirror_mismatch_fails_but_missing_mirror_only_warns(self):
         write_bundle(self.tmp)
         (self.tmp / 'data/repositories.json').write_text('{"tampered": true}', 'utf-8')
-        code, out = run_verifier(self.tmp)
+        code, out = verify_in_process(self.tmp)
         self.assertNotEqual(code, 0)
         self.assertIn('mirror', out)
         (self.tmp / 'data/repositories.json').unlink()
-        code, out = run_verifier(self.tmp)
+        (self.tmp / 'data/snapshot.json').unlink()
+        code, out = verify_in_process(self.tmp)
         self.assertEqual(code, 0, out)
         self.assertIn('warn', out)
 
@@ -249,7 +308,7 @@ class BundleVerifierTests(unittest.TestCase):
     def test_stale_compat_snapshot_fails(self):
         write_bundle(self.tmp)
         (self.tmp / 'data/snapshot.json').write_text('{"stale": true}', 'utf-8')
-        code, out = run_verifier(self.tmp)
+        code, out = verify_in_process(self.tmp)
         self.assertNotEqual(code, 0)
         self.assertIn('compat', out)
 
@@ -337,7 +396,7 @@ class BundleVerifierTests(unittest.TestCase):
         tampered = json.dumps(snapshot, ensure_ascii=False)
         path.write_text(tampered, 'utf-8')
         (self.tmp / 'data/repos/ubs-comm.json').write_text(tampered, 'utf-8')
-        code, out = run_verifier(self.tmp)
+        code, out = verify_in_process(self.tmp)
         self.assertNotEqual(code, 0)
         self.assertIn('index window', out)
         self.assertIn('ubs-comm', out)

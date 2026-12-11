@@ -326,10 +326,7 @@ APP_CONTRACTS = [
     ('timeline_duration_precise',
      'title="${exact(j.duration_ms)}">${minute(j.duration_ms)}'),
     ('timeline_total_precise', 'title="${exact(j.total_ms)}"'),
-    ('num_fn',
-     "function num(n,d=2){return n==null?'—':Number(n)."
-     "toLocaleString('zh-CN',{maximumFractionDigits:d,"
-     'minimumFractionDigits:d});}'),
+    ('num_fn', 'function num(n,d=2){return Units.number(n,d);}'),
     ('minute_fn',
      "function minute(ms){return Units.minutesValue(ms);}"),
     ('exact_fn',

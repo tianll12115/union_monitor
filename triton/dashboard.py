@@ -18,6 +18,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Lock
 
 from .quality import CSV_FIELDS
 
@@ -26,6 +27,8 @@ API = f"https://api.github.com/repos/{REPO}"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EVIDENCE = REPO_ROOT / "evidence" / "triton"
 UTC = timezone.utc
+REST_WORKERS = 4
+REQUEST_INTERVAL = 0.125
 FOCUS_JOBS = {
     "linux-aarch64-a3-800i-4, py3.10": "a3-py310",
     "linux-aarch64-a3-800i-4, py3.11": "a3-py311",
@@ -464,6 +467,16 @@ class GitHub:
     def __init__(self):
         self.token = os.getenv("GH_TOKEN") or os.getenv("GITHUB_TOKEN")
         self.calls = 0
+        self._request_lock = Lock()
+        self._next_request = 0
+
+    def _reserve_request(self):
+        with self._request_lock:
+            wait = self._next_request - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            self._next_request = time.monotonic() + REQUEST_INTERVAL
+            self.calls += 1
 
     def get(self, url, payload=None):
         target = url if url.startswith("https://") else API + url
@@ -473,7 +486,7 @@ class GitHub:
         if data is not None: headers["Content-Type"] = "application/json"
         for attempt in range(4):
             try:
-                self.calls += 1
+                self._reserve_request()
                 with urllib.request.urlopen(urllib.request.Request(target, data=data, headers=headers), timeout=45) as response:
                     return json.load(response), dict(response.headers)
             except urllib.error.HTTPError as exc:
@@ -579,6 +592,10 @@ class GitHub:
 def _write_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def collect_attempt_jobs(api, row, attempt):
+    return api.pages(f"/actions/runs/{row['id']}/attempts/{attempt}/jobs", "jobs")
 
 
 def augment_focus_jobs(runs, as_of):
@@ -759,7 +776,7 @@ def refresh_inflight(api, rows, window_start, cutoff):
             return row, None
         return row, metadata
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=REST_WORKERS) as pool:
         results = list(pool.map(refresh, target))
     refreshed = 0
     for row, metadata in results:
@@ -769,7 +786,8 @@ def refresh_inflight(api, rows, window_start, cutoff):
             row[key] = metadata.get(key)
         if row.get("status") == "completed":
             attempt = int(row.get("run_attempt") or 1)
-            jobs = api.pages(f"/actions/runs/{row['id']}/attempts/{attempt}/jobs", "jobs")
+            jobs = collect_attempt_jobs(api, row, attempt)
+            _write_json(EVIDENCE / "jobs" / f"{row['id']}-{attempt}.json", jobs)
             row.update(jobs=jobs, jobs_complete=True, focus_jobs=focus_from_jobs(jobs))
         refreshed += 1
     if refreshed:
@@ -787,7 +805,7 @@ def collect(hours=72, as_of=None):
     # bounded boundary is published instead of an unaffordable completeness.
     from .discovery import full_history_runs
     fetch_start=None
-    runs=full_history_runs(api,start,end,rerun_lookback=RERUN_LOOKBACK)
+    runs=full_history_runs(api,start,end,rerun_lookback=RERUN_LOOKBACK,parallelism=REST_WORKERS)
     _write_json(EVIDENCE/"discovery-ledger.json",api.discovery_evidence)
     unique={(r["id"], r.get("run_attempt") or 1):r for r in runs}
     runs=list(unique.values())
@@ -801,53 +819,57 @@ def collect(hours=72, as_of=None):
     recover_previous_identities(EVIDENCE, resolver)
     enriched=[]
     association_errors=[]
-    for index,r in enumerate(runs,1):
-        row=dict(r)
-        try:
-            if r["event"] in ("pull_request", "pull_request_target"):
-                row.update(resolver.resolve(r))
-            else:
-                row.update(pr=None, base_branch=r.get("head_branch"))
-        except Exception as exc:
-            association_errors.append({"run_id":r["id"],"url":r.get("html_url"),"error":str(exc),
-                                       "kind":association_error_kind(exc)})
-            # REQ-018/REQ-019: an unresolvable PR is never guessed. It is kept as
-            # an unresolved batch whose evidence gap is surfaced ("未可靠关联 PR")
-            # rather than silently dropped and rather than failing the refresh.
-            # A genuinely ambiguous identity keeps every matched candidate so the
-            # page can show the real alternatives instead of a bare "unknown".
-            candidates=sorted(getattr(exc,"candidates",[]) or [])
-            row.update(pr=None,pr_url=None,pr_title=None,base_branch=None,pr_candidates=candidates,
-                       pr_evidence={"method":"ambiguous" if candidates else "unresolved","run_id":r["id"],
-                                    "candidates":candidates,"error":str(exc)})
-        row.update(author=(r.get("actor") or {}).get("login"),branch=r.get("head_branch"),
-                   display_title=r.get("display_title"),trigger_at=None,trigger_exact=False)
-        attempt=int(r.get("run_attempt") or 1)
-        try:
-            jobs=api.pages(f"/actions/runs/{r['id']}/attempts/{attempt}/jobs","jobs")
-            row.update(jobs=jobs,jobs_complete=True)
-            _write_json(EVIDENCE/"jobs"/f"{r['id']}-{attempt}.json",jobs)
-        except Exception as exc:
-            row.update(jobs=[],jobs_complete=False,jobs_error=str(exc))
-        row["focus_jobs"]=focus_from_jobs(row["jobs"])
-        enriched.append(row)
-        # A rerun's history must reach the aggregator (A04): enumerate every
-        # earlier attempt of this run so each identity and its jobs survive.
-        for earlier in range(1,attempt):
+    # PR matching keeps its ordered, shared cache while independent jobs are fetched.
+    with ThreadPoolExecutor(max_workers=REST_WORKERS) as pool:
+        job_lookups = [pool.submit(collect_attempt_jobs, api, row, int(row.get("run_attempt") or 1))
+                       for row in runs]
+        for index, (r, job_lookup) in enumerate(zip(runs, job_lookups), 1):
+            row=dict(r)
             try:
-                metadata,_=api.get(f"/actions/runs/{r['id']}/attempts/{earlier}")
-                # Validate lifecycle and identity before accepting job evidence.
-                historical=_historical_attempt_row(row,earlier,[],metadata=metadata)
-                _write_json(EVIDENCE/"attempts"/f"{r['id']}-{earlier}.json",metadata)
-                jobs=api.pages(f"/actions/runs/{r['id']}/attempts/{earlier}/jobs","jobs")
-                _write_json(EVIDENCE/"jobs"/f"{r['id']}-{earlier}.json",jobs)
-                historical.update(jobs=jobs,focus_jobs=focus_from_jobs(jobs))
-                enriched.append(historical)
+                if r["event"] in ("pull_request", "pull_request_target"):
+                    row.update(resolver.resolve(r))
+                else:
+                    row.update(pr=None, base_branch=r.get("head_branch"))
             except Exception as exc:
-                failed=_historical_attempt_row(row,earlier,[])
-                failed.update(jobs_complete=False,jobs_error=str(exc))
-                enriched.append(failed)
-        if index%50==0: print(f"REST jobs {index}/{len(runs)}",flush=True)
+                association_errors.append({"run_id":r["id"],"url":r.get("html_url"),"error":str(exc),
+                                           "kind":association_error_kind(exc)})
+                # REQ-018/REQ-019: an unresolvable PR is never guessed. It is kept as
+                # an unresolved batch whose evidence gap is surfaced ("未可靠关联 PR")
+                # rather than silently dropped and rather than failing the refresh.
+                # A genuinely ambiguous identity keeps every matched candidate so the
+                # page can show the real alternatives instead of a bare "unknown".
+                candidates=sorted(getattr(exc,"candidates",[]) or [])
+                row.update(pr=None,pr_url=None,pr_title=None,base_branch=None,pr_candidates=candidates,
+                           pr_evidence={"method":"ambiguous" if candidates else "unresolved","run_id":r["id"],
+                                        "candidates":candidates,"error":str(exc)})
+            row.update(author=(r.get("actor") or {}).get("login"),branch=r.get("head_branch"),
+                       display_title=r.get("display_title"),trigger_at=None,trigger_exact=False)
+            attempt=int(r.get("run_attempt") or 1)
+            try:
+                jobs=job_lookup.result()
+                row.update(jobs=jobs,jobs_complete=True)
+                _write_json(EVIDENCE/"jobs"/f"{r['id']}-{attempt}.json",jobs)
+            except Exception as exc:
+                row.update(jobs=[],jobs_complete=False,jobs_error=str(exc))
+            row["focus_jobs"]=focus_from_jobs(row["jobs"])
+            enriched.append(row)
+            # A rerun's history must reach the aggregator (A04): enumerate every
+            # earlier attempt of this run so each identity and its jobs survive.
+            for earlier in range(1,attempt):
+                try:
+                    metadata,_=api.get(f"/actions/runs/{r['id']}/attempts/{earlier}")
+                    # Validate lifecycle and identity before accepting job evidence.
+                    historical=_historical_attempt_row(row,earlier,[],metadata=metadata)
+                    _write_json(EVIDENCE/"attempts"/f"{r['id']}-{earlier}.json",metadata)
+                    jobs=collect_attempt_jobs(api, r, earlier)
+                    _write_json(EVIDENCE/"jobs"/f"{r['id']}-{earlier}.json",jobs)
+                    historical.update(jobs=jobs,focus_jobs=focus_from_jobs(jobs))
+                    enriched.append(historical)
+                except Exception as exc:
+                    failed=_historical_attempt_row(row,earlier,[])
+                    failed.update(jobs_complete=False,jobs_error=str(exc))
+                    enriched.append(failed)
+            if index%50==0: print(f"REST jobs {index}/{len(runs)}",flush=True)
     failed_jobs=[r for r in enriched if not r.get("jobs_complete")]
     if failed_jobs:
         _write_json(EVIDENCE/"collection-errors.json", failed_jobs)

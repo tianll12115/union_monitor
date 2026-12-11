@@ -1,11 +1,15 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Barrier
+from unittest.mock import patch
 
-from repository_store import save_database
+import repository_store
+from repository_store import atomic_json, save_database
 
 
 def snapshot(name, number=1, build=1):
@@ -17,6 +21,72 @@ def snapshot(name, number=1, build=1):
 
 
 class MultiStorageTests(unittest.TestCase):
+    def test_concurrent_atomic_writers_use_separate_staging_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / 'snapshot.json'
+            replace = Path.replace
+            ready = Barrier(2, timeout=5)
+            staged = set()
+
+            def synchronized_replace(source, destination):
+                if source not in staged:
+                    staged.add(source)
+                    ready.wait()
+                return replace(source, destination)
+
+            snapshots = [{'prs': [1]}, {'prs': [2]}]
+            with patch.object(Path, 'replace', synchronized_replace), ThreadPoolExecutor(2) as pool:
+                writes = [pool.submit(atomic_json, target, value) for value in snapshots]
+                for write in writes:
+                    write.result()
+            self.assertIn(json.loads(target.read_bytes()), snapshots)
+            self.assertEqual(len(staged), 2)
+            self.assertEqual(list(target.parent.iterdir()), [target])
+
+    def test_atomic_replace_failure_preserves_old_file_and_cleans_staging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / 'snapshot.json'
+            atomic_json(target, {'value': '旧'})
+            with patch.object(Path, 'replace', side_effect=PermissionError('replace failed')):
+                with self.assertRaisesRegex(PermissionError, 'replace failed'):
+                    atomic_json(target, {'value': '新'})
+            self.assertEqual(json.loads(target.read_bytes()), {'value': '旧'})
+            self.assertEqual(list(target.parent.iterdir()), [target])
+
+    def test_windows_replace_share_violation_has_bounded_retries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / 'snapshot.json'
+            atomic_json(target, {'value': 1})
+            denied = PermissionError('target is busy')
+            denied.winerror = 32
+            with patch.object(Path, 'replace', side_effect=denied) as replace, \
+                 patch.object(repository_store, 'sleep') as backoff:
+                with self.assertRaisesRegex(PermissionError, 'target is busy'):
+                    atomic_json(target, {'value': 2})
+            self.assertEqual(replace.call_count, 5)
+            self.assertEqual(backoff.call_count, 4)
+            self.assertEqual(json.loads(target.read_bytes()), {'value': 1})
+            self.assertEqual(list(target.parent.iterdir()), [target])
+
+    def test_snapshot_and_index_publish_identical_public_and_private_copies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine = snapshot('ubs-engine')
+            comm = snapshot('ubs-comm')
+            entries = [{'name': 'ubs-engine', 'snapshot': 'repos/ubs-engine.json'}]
+            with patch.object(repository_store, 'ROOT', root):
+                repository_store.publish_snapshot(engine)
+                repository_store.publish_snapshot(comm)
+                repository_store.publish_index(entries, 10, 20)
+            by_path = {name: (root / 'data' / name).read_bytes() for name in (
+                'repos/ubs-engine.json', 'repos/ubs-comm.json', 'snapshot.json', 'repositories.json')}
+            for name, body in by_path.items():
+                self.assertEqual((root / 'web' / 'data' / name).read_bytes(), body)
+            self.assertEqual(by_path['snapshot.json'], by_path['repos/ubs-engine.json'])
+            self.assertEqual(json.loads(by_path['snapshot.json']), engine)
+            self.assertEqual(json.loads(by_path['repos/ubs-comm.json']), comm)
+            self.assertEqual(json.loads(by_path['repositories.json'])['repositories'], entries)
+
     def test_same_pr_and_event_numbers_are_isolated_and_update_is_idempotent(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'test.sqlite'

@@ -18,13 +18,20 @@ class ArtifactError(ValueError):
     """Downloaded artifacts cannot safely be used as this round's inputs."""
 
 
-def _read(path):
+def _read_bytes(path):
     try:
-        value = json.loads(path.read_text(encoding='utf-8'))
+        return path.read_bytes()
+    except OSError as exc:
+        raise ArtifactError(f'{path.name}: {exc}') from exc
+
+
+def _decode_object(path, raw):
+    try:
+        value = json.loads(raw.decode('utf-8'))
         if not isinstance(value, dict):
             raise ValueError('expected a JSON object')
         return value
-    except (OSError, ValueError) as exc:
+    except ValueError as exc:
         raise ArtifactError(f'{path.name}: {exc}') from exc
 
 
@@ -64,10 +71,10 @@ def _check_snapshot(report_file, report, project, context):
     except (ValueError, TypeError, AttributeError) as exc:
         raise ArtifactError('collected_at is invalid') from exc
     path = _snapshot_path(report_file, report.get('snapshot_path'), project['project_id'])
-    raw = path.read_bytes()
+    raw = _read_bytes(path)
     if hashlib.sha256(raw).hexdigest() != report['snapshot_sha256']:
         raise ArtifactError('snapshot hash mismatch')
-    snapshot = _read(path)
+    snapshot = _decode_object(path, raw)
     for key, expected in (('project_id', project['project_id']), ('run_id', context.run_id),
                           ('code_sha', context.code_sha), ('collector', project['collector']),
                           ('window', report['window']), ('collected_at', report['collected_at'])):
@@ -98,7 +105,7 @@ def load_project_reports(root, catalog, context):
     for report_file in sorted(root.rglob('collection-report.json')):
         if not report_file.resolve().is_relative_to(root):
             raise ArtifactError('report escapes the artifact root')
-        report = _read(report_file)
+        report = _decode_object(report_file, _read_bytes(report_file))
         pid = report.get('project_id')
         if pid not in projects:
             raise ArtifactError(f'report references an unknown or disabled project: {pid!r}')

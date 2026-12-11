@@ -21,13 +21,14 @@ from .assemble import assemble_release
 from .report import validate_report
 
 
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
 def _digest(path: Path):
-    data = path.read_bytes()
-    return {"size": len(data), "sha256": sha256_bytes(data)}
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb", buffering=0) as stream, memoryview(bytearray(256 * 1024)) as block:
+        while count := stream.readinto(block):
+            digest.update(block[:count])
+            size += count
+    return {"size": size, "sha256": digest.hexdigest()}
 
 
 def extra_project_ids(reports, catalog) -> list[str]:
@@ -57,6 +58,10 @@ def snapshot_path_of(entry: dict) -> str | None:
 
 def fresh_snapshot_checks(reports, resource_root: Path) -> list[str]:
     """Re-hash every fresh report's snapshot file instead of trusting its hash."""
+    return _fresh_snapshot_checks(reports, resource_root, {})
+
+
+def _fresh_snapshot_checks(reports, resource_root: Path, digests: dict) -> list[str]:
     problems = []
     for pid, report in reports.items():
         if not report or report.get("collection_status") != "success":
@@ -67,11 +72,14 @@ def fresh_snapshot_checks(reports, resource_root: Path) -> list[str]:
         if not rel:
             problems.append(f"{pid}: fresh report has no snapshot_path")
             continue
-        path = resource_root / rel
-        if not path.is_file():
-            problems.append(f"{pid}: fresh snapshot {rel!r} is missing")
-            continue
-        actual = _digest(path)["sha256"]
+        digest = digests.get(rel)
+        if digest is None:
+            path = resource_root / rel
+            if not path.is_file():
+                problems.append(f"{pid}: fresh snapshot {rel!r} is missing")
+                continue
+            digest = _digest(path)
+        actual = digest["sha256"]
         if actual != report.get("snapshot_sha256"):
             problems.append(f"{pid}: fresh snapshot {rel!r} sha256 {actual} does not match report {report.get('snapshot_sha256')!r}")
     return problems
@@ -87,8 +95,7 @@ def build_site_manifest(release: dict, resource_root: Path, *, resource_spec: di
 
     ``resource_spec`` maps a relative path to its metadata (``project``,
     ``snapshot_version`` and ``kind``). Every path is hashed from the actual
-    file; a missing file or a hash that disagrees with the release entry for a
-    fresh project raises instead of emitting a manifest that cannot verify.
+    file. A missing file raises instead of emitting an incomplete manifest.
     """
     resources = {}
     problems = []
@@ -189,7 +196,7 @@ def assemble_verified(
     joined problem list) when any fresh report or resource fails independent
     verification, so a deployable bundle is never produced from fake success.
     """
-    problems = verify_fresh_reports(catalog, context, reports, resource_root)
+    problems = report_problems(reports, catalog, context)
     if problems:
         raise RuntimeError("; ".join(problems))
     release = assemble_release(
@@ -198,4 +205,7 @@ def assemble_verified(
         baseline=baseline, baseline_release_id=baseline_release_id,
     )
     manifest = build_site_manifest(release, resource_root, resource_spec=resource_spec or {})
+    problems = _fresh_snapshot_checks(reports, resource_root, manifest["resources"])
+    if problems:
+        raise RuntimeError("; ".join(problems))
     return release, manifest

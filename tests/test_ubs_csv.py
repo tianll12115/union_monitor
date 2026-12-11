@@ -331,6 +331,7 @@ class SyntheticTreeTests(unittest.TestCase):
             json.dumps(beta), 'utf-8')
         shutil.copy(ROOT / 'web/core.js', root / 'web/core.js')
         shutil.copy(ROOT / 'web/app.js', root / 'web/app.js')
+        shutil.copy(ROOT / 'web/units.js', root / 'web/units.js')
         return root
 
     def run_tool(self, root):
@@ -376,6 +377,13 @@ class SyntheticTreeTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('app.js:pr_heads',
                       report['source_contracts']['missing'])
+
+    def test_tampered_production_timezone_is_detected(self):
+        root = self.build_tree()
+        self.tamper(root, 'units.js', "timeZone: 'Asia/Shanghai'", "timeZone: 'UTC'")
+        code, report = self.run_tool(root)
+        self.assertEqual(code, 1)
+        self.assertTrue(report['date_format']['mismatches'])
 
 
 class CommittedEvidenceTests(unittest.TestCase):

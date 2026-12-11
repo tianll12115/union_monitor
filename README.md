@@ -18,11 +18,9 @@
 
 | 入口 | 说明 |
 |---|---|
-| [工作台](https://tianli-backkom.github.io/union_monitor/#workbench) | 查看已加载快照并进入项目 |
-| [UBS 跨仓总览](https://tianli-backkom.github.io/union_monitor/#ubs) | 九仓对比 → 单仓 PR → 批次与任务 |
-| [Triton 看板](https://tianli-backkom.github.io/union_monitor/#triton) | E2E / NPU 排队趋势与关注批次 |
-
-> 上为历史公开站点；新仓库部署验证通过后再切换到新地址。
+| [工作台](https://tianll12115.github.io/union_monitor/#workbench) | 查看已加载快照并进入项目 |
+| [UBS 跨仓总览](https://tianll12115.github.io/union_monitor/#ubs) | 九仓对比 → 单仓 PR → 批次与任务 |
+| [Triton 看板](https://tianll12115.github.io/union_monitor/#triton) | E2E / NPU 排队趋势与关注批次 |
 
 ## 快速开始
 
@@ -35,7 +33,7 @@ python serve.py --port 8765
 
 打开 [http://127.0.0.1:8765/#workbench](http://127.0.0.1:8765/#workbench)，`Ctrl+C` 停止。服务只监听本机并仅公开 `web/`。
 
-- 需要线上已发布快照时去掉 `--offline`：默认从 `union_monitor/data/` 读取 UBS 索引、各仓快照与 `triton.json`，不会重新采集 GitCode / GitHub。
+- 需要线上已发布快照时去掉 `--offline`：默认从 `union_monitor/data/` 读取 UBS 索引、门禁快照与 `triton.json`，不会重新采集 GitCode / GitHub。
 - 使用细节与统计口径见 [使用指南](docs/user-guide.md)，手动采集见 [采集与运维](docs/operations.md)。
 
 ## 采集日程
@@ -107,7 +105,7 @@ python -X utf8 scripts/verify_interactions.py
 python -X utf8 scripts/verify_freshness.py
 python -X utf8 scripts/verify_acceptance.py --delivering REQ-051
 python -X utf8 scripts/verify_requirements_doc.py
-python -X utf8 -m triton.verify_deployment https://tianli-backkom.github.io/union_monitor/ --triton-manifest web/data/triton-manifest.json --ubs-manifest web/data/ubs-manifest.json
+python -X utf8 -m triton.verify_deployment https://tianll12115.github.io/union_monitor/ --triton-manifest web/data/triton-manifest.json --ubs-manifest web/data/ubs-manifest.json
 ```
 
 最后一条使用本地预期构建 manifest 对照线上文件；与仅使用线上 manifest 的健康检查不同。

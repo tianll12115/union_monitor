@@ -86,7 +86,7 @@ def _daily_runs(api, start, end, event, parallelism):
     return [row for part in ordered_reads(read, intervals, parallelism) for row in part]
 
 
-def full_history_runs(api, start, end, rerun_lookback=None, *, parallelism=1):
+def full_history_runs(api, start, end, rerun_lookback=None, *, parallelism=1, history=None):
     """Enumerate retained repository runs, optionally bounded by a rerun lookback.
 
     A run created inside the window is always discovered because the creation
@@ -105,7 +105,13 @@ def full_history_runs(api, start, end, rerun_lookback=None, *, parallelism=1):
     from .dashboard import dt, iso
     origin = (datetime(2008, 1, 1, tzinfo=timezone.utc) if rerun_lookback is None
               else start - rerun_lookback)
-    rows = interval_runs(api, origin, end, parallelism=parallelism, split_by_day=rerun_lookback is not None)
+    # GitHub allows reruns for 30 days. Keep 35 days before the display
+    # window live, and only reuse older, already terminal exclusions.
+    cold = history.cold_rows(origin, start, end) if history else None
+    live_start = start - timedelta(days=35) if cold is not None else origin
+    rows = interval_runs(api, live_start, end, parallelism=parallelism, split_by_day=rerun_lookback is not None)
+    if cold is not None:
+        rows = cold + rows
     unique = {}
     identity_fields = ("id", "run_attempt", "event", "created_at", "run_started_at", "updated_at", "head_sha", "workflow_id", "path")
     for row in rows:
@@ -144,7 +150,7 @@ def full_history_runs(api, start, end, rerun_lookback=None, *, parallelism=1):
             candidate, reason = False, "rerun_started_before_display_window"
         else:
             candidate, reason = False, "first_attempt_before_display_window"
-        entry = {key: row.get(key) for key in ("id", "run_attempt", "event", "created_at", "run_started_at", "updated_at")}
+        entry = {key: row.get(key) for key in ("id", "run_attempt", "event", "created_at", "run_started_at", "updated_at", "status")}
         entry.update(run_attempt=attempt, candidate=candidate, reason=reason)
         entries.append(entry)
         if candidate:
@@ -157,6 +163,12 @@ def full_history_runs(api, start, end, rerun_lookback=None, *, parallelism=1):
                               "boundary": ("Only source-retained records; paginated observations are not an atomic snapshot."
                                            + ("" if rerun_lookback is None else
                                               f" Reruns of runs created earlier than {iso(origin)} may be missed."))}
+    if cold is not None:
+        api.discovery_evidence["incremental"] = {
+            "daily_run": history.rid, "baseline_end": iso(history.cutoff),
+            "live_start": iso(live_start), "retained_exclusions": len(cold),
+            "live_observations": len(entries) - len(cold),
+        }
     return candidates
 
 

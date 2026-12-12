@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: pages
@@ -64,6 +65,8 @@ jobs:
       - name: Collect Triton gate data
         env:
           GH_TOKEN: ${{ secrets.GH_TOKEN || github.token }}
+          TRITON_HISTORY_TOKEN: ${{ github.token }}
+          TRITON_HISTORY_MODE: refresh
         run: python -X utf8 -m triton.dashboard --hours 72
 
       - name: Retain Triton collection evidence

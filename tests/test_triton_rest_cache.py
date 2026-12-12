@@ -64,6 +64,7 @@ class RestCacheTests(unittest.TestCase):
         self.assertEqual(self.tags(api), [TAG])
         self.assertEqual(api.calls, 1)
         self.assertEqual(rows, ROWS["jobs"])
+        self.assertEqual(api.cache.stats["jobs_eligible"], 1)
         self.assertEqual(api.cache.stats["jobs_304"], 1)
         rows[0]["name"] = "local mutation"
         api.cache.commit()
@@ -106,6 +107,7 @@ class RestCacheTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "empty page contradicts"):
             discovery.interval_runs(api, start, stop)
         self.assertEqual(self.tags(api), [TAG, None])
+        self.assertEqual(api.cache.stats["history_eligible"], 1)
         self.assertEqual(api.cache.stats["history_304"], 1)
         api = self.source(error(ETag=TAG), response(last))
         self.assertEqual(discovery.interval_runs(api, start, stop), rows)

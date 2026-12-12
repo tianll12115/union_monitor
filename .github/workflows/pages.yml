@@ -69,19 +69,9 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Restore Triton REST response cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            .tmp/triton-rest-v1
-          key: triton-rest-v1-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: |
-            triton-rest-v1-${{ runner.os }}-
-
       - name: Collect Triton gating data
         env:
           GH_TOKEN: ${{ secrets.GH_TOKEN || github.token }}
-          TRITON_REST_CACHE: .tmp/triton-rest-v1
         run: python -X utf8 -m triton.dashboard --hours 72
 
       - name: Retain Triton collection evidence
@@ -101,13 +91,6 @@ jobs:
 
       - name: Verify UBS snapshot bundle and stamp manifest
         run: python -X utf8 validate_bundle.py --write-manifest
-
-      - name: Save Triton REST response cache
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            .tmp/triton-rest-v1
-          key: triton-rest-v1-${{ runner.os }}-${{ github.run_id }}
 
       - name: Save shared UBS snapshot cache
         uses: actions/cache/save@v4

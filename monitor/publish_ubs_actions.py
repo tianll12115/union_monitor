@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -32,6 +33,29 @@ def overview_snapshot(snapshot):
     return {**overview, "repositories": repositories}
 
 
+def actions_shard_path(repository):
+    name = repository.rsplit("/", 1)[-1] if isinstance(repository, str) else ""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+        raise ValueError(f"Invalid Actions repository name: {name!r}")
+    return f"repos/actions/{name}.json"
+
+
+def actions_shard_paths(snapshot):
+    paths = {}
+    for identity, repo in snapshot["repositories"].items():
+        repository = repo["meta"]["repository"]
+        if identity != f"gitcode:{repository}":
+            raise ValueError(f"Actions repository identity mismatch: {identity!r}")
+        paths[identity] = actions_shard_path(repository)
+    if len({path.casefold() for path in paths.values()}) != len(paths):
+        raise ValueError("Actions repository shard paths overlap")
+    return paths
+
+
+def repository_snapshot(snapshot, identity):
+    return {**snapshot, "repositories": {identity: snapshot["repositories"][identity]}}
+
+
 def refresh(root, project, cutoff, collector=collect):
     context = RunContext(
         run_id=os.environ.get("GITHUB_RUN_ID", "local"),
@@ -59,6 +83,9 @@ def refresh(root, project, cutoff, collector=collect):
             })
     index["actions_snapshot"] = True
     index["actions_overview"] = overview_snapshot(snapshot)
+    index["actions_shards"] = actions_shard_paths(snapshot)
+    for identity, relative in index["actions_shards"].items():
+        atomic_json(web / relative, repository_snapshot(snapshot, identity))
     atomic_json(web / "ubs-actions.json", snapshot)
     atomic_json(index_file, index)
     mirror = root / "data" / "repositories.json"

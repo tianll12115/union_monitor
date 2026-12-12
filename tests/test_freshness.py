@@ -168,6 +168,14 @@ class SyntheticTreeTests(unittest.TestCase):
                       report['source_contracts']['missing'])
         self.assertTrue(report['freshness_slots']['mismatches'])
 
+    def test_observation_cannot_replace_the_window_cutoff_for_freshness(self):
+        root = self.build_tree()
+        self.tamper(root, 'triton-view.js', 'core.freshnessSlots(now, payload.window_end)',
+                    'core.freshnessSlots(now, payload.collected_at)')
+        code, report = self.run_tool(root)
+        self.assertEqual(code, 1)
+        self.assertIn('triton-view.js:freshness_slots_call', report['source_contracts']['missing'])
+
     def test_tampered_freshness_text_exit_one(self):
         root = self.build_tree()
         self.tamper(root, 'triton-view.js', '当前展示最后一次成功采集结果',

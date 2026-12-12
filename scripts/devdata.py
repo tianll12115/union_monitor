@@ -9,6 +9,7 @@ Files produced (online fetch or offline copy):
   web/data/repositories.json                  multi-repo index
   web/data/<repositories[].snapshot>          per-repo snapshots (e.g. repos/ubs-engine.json)
   web/data/ubs-actions.json                    current UBS Actions snapshot when referenced
+  web/data/repos/actions/<name>.json         local repository details projected from that snapshot
   data/snapshot.json                          ubs-engine compat snapshot for offline/legacy data
   web/data/triton.json                        Triton dashboard JSON (legacy HTML also accepted)
 
@@ -124,6 +125,24 @@ def publish_catalog(source=None, target=None, written: list | None = None) -> Pa
     return target
 
 
+def write_actions_shards(index, snapshot, written):
+    """Recreate the matching shard files from the already downloaded full snapshot."""
+    from monitor.publish_ubs_actions import repository_snapshot
+    from repository_store import atomic_json
+    from validate_bundle import actions_shard_owners, valid_actions_snapshot
+
+    try:
+        shards = actions_shard_owners(index)
+    except ValueError as error:
+        raise DevDataError(f"repositories.json: {error}") from error
+    if not valid_actions_snapshot(snapshot, index):
+        raise DevDataError("ubs-actions.json: full snapshot does not match the versioned overview")
+    for relative, identity in shards.items():
+        target = WEB_DATA_DIR / relative
+        atomic_json(target, repository_snapshot(snapshot, identity))
+        written.append((target, target.stat().st_size))
+
+
 def run_online(ubs_base: str, triton_url: str, written: list) -> None:
     ubs_base = ubs_base.rstrip("/")
 
@@ -139,6 +158,8 @@ def run_online(ubs_base: str, triton_url: str, written: list) -> None:
         action_data = fetch(f"{ubs_base}/data/ubs-actions.json")
         actions = parse_json(action_data, "ubs-actions.json")
         require_keys(actions, ["project_id", "collector", "repositories", "window"], "ubs-actions.json")
+        if "actions_shards" in index_payload:
+            write_actions_shards(index_payload, actions, written)
         write_file(WEB_DATA_DIR / "ubs-actions.json", action_data, written)
     write_file(WEB_DATA_DIR / "repositories.json",
                json.dumps(index_payload, ensure_ascii=False, indent=2).encode("utf-8") + b"\n", written)
@@ -247,4 +268,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if __package__ is None:
+        sys.path.insert(0, str(REPO_ROOT))
     sys.exit(main())

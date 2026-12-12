@@ -2,9 +2,10 @@
 
 from bisect import bisect_left
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatchcase
 from urllib.parse import urlencode
+
+from source_workers import ordered_reads
 
 
 def summarize(created_ms, runs, required_workflows):
@@ -323,16 +324,7 @@ def collect_repository(client, repository, config, start, cutoff, *, workers=1):
             "feedback": feedback, "runs": normalized,
         }
 
-    # All workers use one Client, which bounds the aggregate request rate.
-    # Submit one bounded group at a time so a failed record stops further PRs.
-    ordered = sorted(selected.items())
-    if workers > 1 and len(ordered) > 1:
-        records = []
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for offset in range(0, len(ordered), workers):
-                records.extend(pool.map(read_record, ordered[offset:offset + workers]))
-    else:
-        records = list(map(read_record, ordered))
+    records = ordered_reads(read_record, sorted(selected.items()), workers)
 
     return {
         "meta": {
@@ -383,20 +375,24 @@ def collect(project, context, work_dir, *, runner=None, now=None):
     from . import collect_repositories
 
     window = context.window_for(project)
+    session = None
     if runner is None:
         from os import environ
         from tempfile import TemporaryDirectory
         from collect import Client
+        from source_http import HTTPSGetSession
         from . import _default_now
 
         root = Path(__file__).resolve().parents[2]
         configs = json.loads((root / "ubs_actions_gates.json").read_text("utf-8"))
+        session = HTTPSGetSession("api.gitcode.com", timeout=40, interval=0.1)
 
         def runner(repository, _project, _context):
             slug = repository["repository_id"].split(":", 1)[1]
             with TemporaryDirectory(prefix="ubs-actions-") as raw:
                 snapshot = collect_repository(
-                    Client(Path(raw), refresh=True, gitcode_token=environ.get("GITCODE_TOKEN")),
+                    Client(Path(raw), refresh=True, gitcode_token=environ.get("GITCODE_TOKEN"),
+                           gitcode_session=session),
                     slug, dict(configs[slug], target_branches=repository["target_branches"]),
                     window["start_at"], window["end_at"], workers=4,
                 )
@@ -418,4 +414,8 @@ def collect(project, context, work_dir, *, runner=None, now=None):
                   for key, value in expected.items() if meta.get(key) != value]
         return {"passed": not errors, "errors": errors}
 
-    return collect_repositories(project, context, work_dir, runner=runner, validator=validate, now=now)
+    try:
+        return collect_repositories(project, context, work_dir, runner=runner, validator=validate, now=now)
+    finally:
+        if session is not None:
+            session.close()

@@ -9,6 +9,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import urlopen
 
+from repository_store import atomic_write
 from validate_bundle import MANIFEST_NAME, bundle_targets, load_index
 
 
@@ -45,8 +46,7 @@ def restore(root, site):
             if required:
                 raise ValueError(f'missing or empty {base + quote(relative)}')
             return False
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(body)
+        atomic_write(target, body)
         counts['fallback'] += 1
         print(f'[ensure-UBS-data] restored {relative} from {base}')
         return True
@@ -62,6 +62,7 @@ def restore(root, site):
     ensure('repositories.json', index_path)
     index = load_index(web)
     targets = bundle_targets(web, index)
+    actions_files = {'ubs-actions.json', *index.get('actions_shards', {}).values()}
     manifest = web / MANIFEST_NAME
     recorded = {}
     if ensure(MANIFEST_NAME, manifest, required=False):
@@ -79,7 +80,7 @@ def restore(root, site):
             ensure(relative, target)
         elif not target.is_file():
             continue
-        if relative != 'ubs-actions.json':
+        if relative not in actions_files:
             mirror_missing(relative, target)
     mirror_missing('repositories.json', index_path)
     print('[ensure-UBS-data] summary: ' + ' '.join(f'{key}={value}' for key, value in counts.items()))

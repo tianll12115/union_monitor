@@ -9,6 +9,7 @@ from unittest.mock import patch
 import validate_bundle
 from triton.quality import fingerprint
 from triton.verify_deployment import RETRIES, DeploymentMismatch, check_all, main as verify_main, run
+from test_bundle_verifier import sharded_actions_files
 
 SITE = "https://example.github.io/ubs_core_monitor"
 
@@ -218,13 +219,82 @@ class VerifyDeploymentTests(unittest.TestCase):
         self.assertEqual(record["triton"]["fingerprint"], fingerprint(self.triton_payload))
 
     def test_published_index_requires_the_actions_snapshot(self):
-        from triton.verify_deployment import _required_files_from_index
+        from triton.verify_deployment import _index_requirements
         index = json.dumps({"actions_snapshot": True, "repositories": [
             {"name": "ubs-engine", "snapshot": "repos/ubs-engine.json"}
         ]}).encode("utf-8")
-        files, errors = _required_files_from_index(index, "https://example.test/repositories.json")
+        _, files, shards, errors = _index_requirements(index, "https://example.test/repositories.json")
         self.assertEqual(files, {"repositories.json", "ubs-actions.json", "repos/ubs-engine.json"})
+        self.assertFalse(shards)
         self.assertEqual(errors, [])
+
+    def sharded_publish(self, files, *, without_digest=(), without_file=()):
+        self.ubs_files = {relative: raw for relative, raw in files.items() if relative not in without_file}
+        digests = {relative: hashlib.sha256(raw).hexdigest()
+                   for relative, raw in files.items() if relative not in without_digest}
+        self.ubs_manifest.write_text(json.dumps({
+            'files': digests, 'fingerprint': validate_bundle.recompute_fingerprint(digests),
+        }), encoding='utf-8')
+        return self.publish()
+
+    def test_post_deploy_checks_each_actions_shard_once(self):
+        files = sharded_actions_files()
+        fetch, calls = self.sharded_publish(files)
+        records, problems = check_all(SITE, self.triton_manifest, self.ubs_manifest, fetch_resource=fetch)
+        self.assertFalse(problems)
+        self.assertEqual([entry['file'] for entry in records['ubs']['files']], sorted(files))
+        for relative in files:
+            self.assertEqual(calls.count(f'{SITE}/data/{relative}'), 1, relative)
+
+    def test_post_deploy_rejects_a_missing_shard_file_or_digest(self):
+        files = sharded_actions_files()
+        omitted = 'repos/actions/OmniStateStore.json'
+        for kwargs, reason in (({'without_digest': (omitted,)}, 'absent from this build'),
+                               ({'without_file': (omitted,)}, 'cannot fetch published file')):
+            with self.subTest(kwargs=kwargs):
+                fetch, calls = self.sharded_publish(files, **kwargs)
+                records, problems = check_all(SITE, self.triton_manifest, self.ubs_manifest, fetch_resource=fetch)
+                self.assertNotIn('ubs', records)
+                self.assertTrue(any(omitted in problem and reason in problem for problem in problems), problems)
+                self.assertEqual(calls.count(f'{SITE}/data/{omitted}'), 1)
+
+    def test_post_deploy_rejects_a_rehashed_shard_with_mismatched_content(self):
+        files = sharded_actions_files()
+        relative = 'repos/actions/ubs-engine.json'
+        shard = json.loads(files[relative])
+        shard['snapshot_id'] = 'b' * 64
+        for raw in (json.dumps(shard).encode(), b'not JSON'):
+            with self.subTest(raw=raw[:10]):
+                fetch, _ = self.sharded_publish(files | {relative: raw})
+                records, problems = check_all(SITE, self.triton_manifest, self.ubs_manifest, fetch_resource=fetch)
+                self.assertNotIn('ubs', records)
+                self.assertTrue(any(relative in problem and 'does not match the full UBS Actions snapshot' in problem
+                                    for problem in problems), problems)
+
+    def test_post_deploy_rejects_mismatched_generation_descriptor(self):
+        files = sharded_actions_files()
+        index = json.loads(files['repositories.json'])
+        index['actions_shards'] = {'gitcode:openeuler/ubs-engine': 'repos/actions/ubs-engine.json'}
+        fetch, _ = self.sharded_publish(files | {'repositories.json': json.dumps(index).encode()})
+        records, problems = check_all(SITE, self.triton_manifest, self.ubs_manifest, fetch_resource=fetch)
+        self.assertNotIn('ubs', records)
+        self.assertTrue(any('actions_shards' in problem for problem in problems), problems)
+
+    def test_post_deploy_rejects_an_unreadable_shard_index(self):
+        files = sharded_actions_files()
+        fetch, _ = self.sharded_publish(files | {'repositories.json': b'{missing'})
+        records, problems = check_all(SITE, self.triton_manifest, self.ubs_manifest, fetch_resource=fetch)
+        self.assertNotIn('ubs', records)
+        self.assertTrue(any('repositories.json' in problem and 'not valid JSON' in problem for problem in problems))
+
+    def test_post_deploy_rejects_shards_without_a_complete_full_snapshot(self):
+        files = sharded_actions_files()
+        for raw, detail in ((b'not JSON', 'cannot load'), (b'{}', 'not a complete')):
+            with self.subTest(raw=raw):
+                fetch, _ = self.sharded_publish(files | {'ubs-actions.json': raw})
+                records, problems = check_all(SITE, self.triton_manifest, self.ubs_manifest, fetch_resource=fetch)
+                self.assertNotIn('ubs', records)
+                self.assertTrue(any('ubs-actions.json' in problem and detail in problem for problem in problems), problems)
 
     def test_missing_local_manifest_fails_closed(self):
         # REQ-022 AC01: without this build's baseline the tool refuses to verify.

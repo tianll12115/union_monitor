@@ -3,6 +3,7 @@ import argparse
 import concurrent.futures as futures
 import hashlib
 import html
+import http.client
 import json
 import re
 import uuid
@@ -63,8 +64,9 @@ def downstream(console):
     return set(found)
 
 class Client:
-    def __init__(self,cache,refresh=False,offline=False,*,gitcode_token=None):
+    def __init__(self,cache,refresh=False,offline=False,*,gitcode_token=None,gitcode_session=None):
         self.gitcode_token=gitcode_token
+        self.gitcode_session=gitcode_session
         self.cache=cache;cache.mkdir(parents=True,exist_ok=True)
         self.refresh=refresh;self.offline=offline;self.lock=threading.Lock();self.last=0;self.observed_at=[]
     def get(self,url,mutable=False,env=False):
@@ -74,17 +76,20 @@ class Client:
             return cached['body']
         if self.offline:raise RuntimeError('离线缓存缺失: '+url)
         for attempt in range(5):
-            with self.lock:
-                wait=max(0,.10-(time.monotonic()-self.last))
-                if wait:time.sleep(wait)
-                self.last=time.monotonic()
+            req=urllib.request.Request(url,headers={'User-Agent':'ubs-pr-efficiency/1.0','Accept':'application/json,text/plain,*/*'})
+            gitcode=req.type == 'https' and req.host == 'api.gitcode.com'
+            session=self.gitcode_session if gitcode else None
+            if session is None:
+                with self.lock:
+                    wait=max(0,.10-(time.monotonic()-self.last))
+                    if wait:time.sleep(wait)
+                    self.last=time.monotonic()
             try:
-                req=urllib.request.Request(url,headers={'User-Agent':'ubs-pr-efficiency/1.0','Accept':'application/json,text/plain,*/*'})
-                if self.gitcode_token and req.type == 'https' and req.host == 'api.gitcode.com':
+                if self.gitcode_token and gitcode:
                     req.add_unredirected_header('Authorization', 'Bearer '+self.gitcode_token)
-                with urllib.request.urlopen(req,timeout=40) as r:
+                with (session.open(req) if session else urllib.request.urlopen(req,timeout=40)) as r:
                     body=r.read().decode('utf-8');ctype=r.headers.get('Content-Type','')
-                if 'json' in ctype:body=json.loads(body)
+                    if 'json' in ctype:body=json.loads(body)
                 if env:
                     vals=body.get('envMap',{})
                     body={k:vals[k] for k in ENV_KEYS if k in vals}
@@ -93,8 +98,7 @@ class Client:
                 tmp=p.with_suffix('.'+uuid.uuid4().hex+'.tmp');tmp.write_text(json.dumps(payload,ensure_ascii=False),'utf-8');tmp.replace(p)
                 return body
             except urllib.error.HTTPError as e:
-                if e.code in [401,403,404]:raise
-                if attempt==4:raise
+                if e.code in [401,403,404] or (session and 300 <= e.code < 400):raise
                 if e.code==429:
                     # GitCode throttles unauthenticated traffic per source IP and
                     # its window lasts minutes: 2026-11-01 and 2026-11-04 both
@@ -103,11 +107,19 @@ class Client:
                     reset=e.headers.get('Retry-After') if e.headers else None
                     try:delay=float(reset)
                     except (TypeError,ValueError):delay=30*2**attempt
-                    time.sleep(max(1.0,min(delay,120.0)))
+                    delay=max(1.0,min(delay,120.0))
+                    if session:session.cooldown(delay)
+                    if attempt==4:raise
+                    if session is None:time.sleep(delay)
                     continue
+                if attempt==4:raise
                 time.sleep(2**attempt)
             except (OSError,ValueError):
                 if attempt==4:raise
+                time.sleep(2**attempt)
+            except http.client.HTTPException:
+                # A stale keep-alive socket or short read was discarded.
+                if session is None or attempt==4:raise
                 time.sleep(2**attempt)
     def pages(self,path,params=None):
         rows=[];seen=set()

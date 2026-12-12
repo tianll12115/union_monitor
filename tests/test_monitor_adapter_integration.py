@@ -20,12 +20,12 @@ def context():
     return RunContext(run_id='run-boundary-1', code_sha='e'*40, cutoff_at='2026-10-10T00:00:00Z')
 
 
-class EmptyGitHub:
+class EmptyGitHub(dashboard.GitHub):
     """Only the empty Actions REST responses; real collect/quality code runs."""
-    def __init__(self):
-        self.calls = 0
 
     def get(self, path):
+        if self.session.host != 'api.github.com':
+            raise AssertionError('unexpected GitHub API origin')
         if '/actions/runs?' not in path or 'created=' not in path or 'per_page=' not in path:
             raise AssertionError('unexpected transport request: ' + path)
         self.calls += 1

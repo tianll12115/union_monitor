@@ -5,7 +5,8 @@ let snapshot,filtered=[],batchList=[],page=1,view='ubs',detailPR=null,detailRepo
 let migrationNotice=null;
 
 const reloadGate=Metrics.createReloadGate();
-let ubsOverviewOnly=false, requestUBSDetails=null;
+let ubsOverviewOnly=false, requestUBSDetails=null, ubsShardIndex=null;
+let ubsRepositoryDetails=new Map(), ubsRepositoryErrors=new Map();
 function num(n,d=2){return Units.number(n,d);}
 const date=Units.shanghaiDate;
 function minute(ms){return Units.minutesValue(ms);}
@@ -265,7 +266,7 @@ function applyRoute(route){
  view=ubs?(repo?'ubs-repo':'ubs'):domain;
  if(repo)currentRepository=r.repo;
   if(view!==prevView||(repo&&prevRepo!==currentRepository))filterUndo=null;
-  snapshot=ubsOverviewOnly?null:repositorySnapshots[currentRepository]||null;
+  snapshot=(ubsOverviewOnly?ubsRepositoryDetails.get(currentRepository):repositorySnapshots[currentRepository])||null;
   /* TA-007: 重入同一 Triton 路由（如 Triton 数据与 UBS 索引先后到达各触发一次 navigate）
      不得关闭刚由深链接打开的详情；真正离开 triton 或切换 repo 时才关闭。 */
   if(!(prevView==='triton'&&domain==='triton')&&(detailPR||$('detail').open)&&(domain!=='ubs'||!repo||currentRepository!==detailRepo))closeDetailContext();if(!Router.keepPRPage(prevRepo,view,currentRepository))page=1;
@@ -313,24 +314,26 @@ function applyRoute(route){
     }else if(tritonStatus==='failed')$('footerMeta').textContent='TRITON 数据读取失败';
     else $('footerMeta').textContent='';
   }else if(cross&&!repositoryIndex)$('footerMeta').textContent='';
- $('repositoryStatus').textContent=repo?(ubsOverviewOnly?'总览已读取':entry?repositoryState(entry,snapshot):''):'';
+ $('repositoryStatus').textContent=repo?(ubsOverviewOnly&&!snapshot?'总览已读取':entry?repositoryState(entry,snapshot):''):'';
  if(ubs&&!cross&&!repositoryIndex){$('notice').textContent=ubsStatus==='failed'?'仓库索引未读取，UBS 视图暂不可用':'';$('notice').hidden=ubsStatus!=='failed';}
   else{$('notice').hidden=!ubs||cross||(!entry?.error&&entry?.status==='success'&&snapshot?.meta.start_ms===repositoryIndex?.start_ms&&snapshot?.meta.end_ms===repositoryIndex?.end_ms);$('notice').textContent=ubs?(entry?[repositoryState(entry,snapshot),entry.error].filter(Boolean).join(' · '):'未找到仓库'):'';}
   if(migrationNotice){if(migrationNotice.domain===domain){$('notice').hidden=false;$('notice').textContent=migrationNotice.text;}else migrationNotice=null;}
   $('loading').hidden=!ubs||(cross?!!repositoryIndex:!!snapshot);
   if(ubs&&ubsIndexError){
     $('loading').hidden=false;
-    $('loading').textContent=ubsOverviewOnly
+    $('loading').textContent=ubsOverviewOnly&&!ubsShardIndex
       ? '无法读取仓库明细：'+ubsIndexError+'。总览仍可查看，请重新加载快照。'
       : repositoryIndex
       ? '重新加载快照失败：'+ubsIndexError+'。当前仍显示 '+freshnessText()+' 采集的快照，数据未更新。'
       : '无法读取看板：'+ubsIndexError+'。请重新加载快照。';
   }
   if(repo&&!snapshot&&repositoryIndex){
-    if(!ubsIndexError)$('loading').textContent=ubsOverviewOnly?'正在读取完整的仓库快照…':entry?.status==='failed'?'该仓库'+(entry.error||'数据不可用')+'。其他仓库与 Triton 数据不受影响。':'该仓库尚无可用快照。可查看其他仓库，或稍后重新加载。';
+    const detailError=ubsRepositoryErrors.get(currentRepository);
+    if(detailError)$('loading').textContent='无法读取仓库明细：'+detailError+'。总览仍可查看，请重新加载快照。';
+    else if(!ubsIndexError)$('loading').textContent=ubsOverviewOnly?'正在读取完整的仓库快照…':entry?.status==='failed'?'该仓库'+(entry.error||'数据不可用')+'。其他仓库与 Triton 数据不受影响。':'该仓库尚无可用快照。可查看其他仓库，或稍后重新加载。';
     $('repoMain').hidden=true;
-    $('footerMeta').textContent=currentRepository+(ubsIndexError||entry?.status==='failed'?' · 快照读取失败':' · 未获取数据');
-    if(ubsOverviewOnly)requestUBSDetails?.();
+    $('footerMeta').textContent=currentRepository+(ubsIndexError||detailError||entry?.status==='failed'?' · 快照读取失败':' · 未获取数据');
+    if(ubsOverviewOnly)requestUBSDetails?.(currentRepository);
   }
  if(repo&&snapshot){
   renderRepoAnalysis();
@@ -356,7 +359,7 @@ async function exportRepositories(){
   const ready=await request?.();
   button.disabled=false;
   if(!ready||view!=='ubs'||requestUBSDetails!==request){
-   if(notice.isConnected)notice.textContent='完整仓库快照不可用，请重新加载后导出。';
+   if(notice.isConnected)notice.textContent='完整仓库快照不可用，请重试或重新加载后导出。';
    return;
   }
  }
@@ -376,7 +379,19 @@ async function download(rows,name,meta){
 /* UDR-019: versioned public export. Each export scope declares its entity,
    analysis scope, count and unit up front, and binds the release/snapshot
    identity at click time (never after navigation or a snapshot swap). */
-function versionedMeta(entity,scope,count,unit,snap){const s=snap||snapshot;return {entity,scope,count:count==null?null:count,unit:unit||'条',duration_unit:'ms',report_version:'ubs-export-report-v1',profile_version:repositoryIndex?.actions_snapshot?'ubs-actions-first-feedback-v1':'ubs-pr-representative-v1',submission_time_profile:'ubs-latest-code-submission-v1',sort_key:entity==='L 记录（PR）'?($('sort').value||''):'',sort_direction:'desc',snapshot_id:release?.projects?.ubs?.snapshot_version||null,snapshot_fingerprint:s?.meta?.collected_at||null,collected_at:s?.meta?.collected_at||repositoryIndex?.generated_at||null,time_basis:release?.projects?.ubs?.window?.time_basis||'pr_created_at'};}
+function versionedMeta(entity,scope,count,unit,snap){
+ const s=snap||snapshot;
+ const actions=s?s.meta?.profile==='ubs-actions-first-feedback-v1':repositoryIndex?.actions_snapshot;
+ const sourceId=s?s.meta?.snapshot_id:repositoryIndex?.snapshot_id;
+ const released=release?.projects?.ubs;
+ return {entity,scope,count:count==null?null:count,unit:unit||'条',duration_unit:'ms',report_version:'ubs-export-report-v1',
+  profile_version:actions?'ubs-actions-first-feedback-v1':'ubs-pr-representative-v1',submission_time_profile:'ubs-latest-code-submission-v1',
+  sort_key:entity==='L 记录（PR）'?($('sort').value||''):'',sort_direction:'desc',
+  snapshot_id:(actions&&sourceId)||released?.snapshot_version||null,
+  snapshot_fingerprint:sourceId||s?.meta?.collected_at||null,
+  collected_at:s?.meta?.collected_at||repositoryIndex?.generated_at||null,
+  time_basis:actions&&sourceId?'pr_created_at':released?.window?.time_basis||'pr_created_at'};
+}
 function exportPRs(){
  if(repositoryIndex?.actions_snapshot){
   const heads=['仓库','PR','标题','状态','作者','创建时间','合入时间','执行次数','最长门禁耗时 ms','最长排队耗时 ms'];
@@ -409,14 +424,18 @@ function renderRefreshedRoute(){
   if($('detail').open)refreshPending=true;
   else navigate(location.hash);
 }
-function adoptUBS({index,snapshots},{overview=false,refresh=true}={}){
+function adoptUBS({index,snapshots},{overview=false,refresh=true,details=new Map(),shardIndex=null}={}){
  repositoryIndex=index;
  repositorySnapshots=snapshots;
  ubsOverviewOnly=overview;
+ ubsShardIndex=shardIndex;
+ ubsRepositoryDetails=details;
+ ubsRepositoryErrors=new Map();
  if(!overview&&view==='ubs')snapshot=snapshots[currentRepository]||null;
- ubsStatus='ok';
+ // Reading details from a retained generation cannot clear an index refresh failure.
+ if(!ubsIndexError)ubsStatus='ok';
  $('repositorySelect').innerHTML=index.repositories.map(r=>`<option value="${esc(r.name)}">${esc(r.name)}</option>`).join('');
- $('loading').hidden=true;
+ if(!ubsIndexError)$('loading').hidden=true;
  updateFreshness();
  if(refresh&&view!=='triton')renderRefreshedRoute();
 }
@@ -431,6 +450,62 @@ async function readUBSActions(index,overview,cache){
  if(!window.UBSActions.validSnapshot(data,index.repositories))throw Error('Actions 快照格式或仓库范围无效');
  if(overview&&!window.UBSActions.sameSnapshot(overview,data))throw Error('总览与仓库明细的快照版本不一致');
  return window.UBSActions.project(data);
+}
+function actionsDetailSource(index,overview,cache,gen){
+ const actions=window.UBSActions;
+ const paths=new Map(index.repositories.map(entry=>[entry.name,actions.shardPath?.(index,entry)]));
+ const sharded=[...paths.values()].some(Boolean);
+ let full;
+ const readFull=()=>full??=readUBSActions(index,overview,cache).then(result=>({result,full:true})).catch(error=>{
+  full=undefined;
+  throw error;
+ });
+ async function read(name){
+  const path=paths.get(name);
+  if(path){
+   const entry=index.repositories.find(repo=>repo.name===name);
+   try{
+    const shard=await readJSON('data/'+path,'仓库明细',cache);
+    if(!actions.validShard(shard,overview,entry))throw Error('仓库明细与总览快照不一致');
+    return {result:actions.project(shard),full:false};
+   }catch(error){
+    if(!reloadGate.isCurrent(gen))throw error;
+    // An incomplete edge response may still have a verified matching full snapshot.
+   }
+  }
+  return readFull();
+ }
+ return {read,sharded};
+}
+function installActionsDetails(source,gen){
+ const requests=new Map();
+ return name=>{
+  if(!source.sharded)name=undefined;
+  if(!ubsOverviewOnly||ubsRepositoryDetails.has(name))return Promise.resolve(true);
+  if(!requests.has(name)){
+   requests.set(name,source.read(name).then(({result,full})=>{
+    if(!reloadGate.isCurrent(gen))return false;
+    if(!ubsOverviewOnly)return true;
+    if(full)adoptUBS(result,{refresh:view==='ubs-repo'});
+    else{
+     ubsRepositoryDetails.set(name,result.snapshots[name]);
+     if(view==='ubs-repo'&&currentRepository===name)renderRefreshedRoute();
+    }
+    return true;
+   }).catch(error=>{
+    if(!reloadGate.isCurrent(gen))return false;
+    // An aggregate export can retry independently of healthy repository shards.
+    if(!name&&source.sharded)requests.delete(name);
+    else if(!name)failUBS(error);
+    else{
+     ubsRepositoryErrors.set(name,error.message);
+     if(view==='ubs-repo'&&currentRepository===name)renderRefreshedRoute();
+    }
+    return false;
+   }));
+  }
+  return requests.get(name);
+ };
 }
 async function load(manual=false){
  const gen=reloadGate.begin();
@@ -452,24 +527,27 @@ async function load(manual=false){
    let snapshots={};
    if(index.actions_snapshot===true){
     const overview=window.UBSActions.overviewOf?.(index);
-    if(overview&&!manual){
-     let details;
-     const request=()=>details??=readUBSActions(index,overview,cache).then(result=>{
-      if(!reloadGate.isCurrent(gen))return false;
-      adoptUBS(result,{refresh:view==='ubs-repo'});
-      return true;
-     }).catch(error=>{
-      if(reloadGate.isCurrent(gen))failUBS(error);
-      return false;
-     });
-     requestUBSDetails=request;
-     adoptUBS(window.UBSActions.project(overview),{overview:true});
-     if(view==='ubs-repo')await request();
-     else tritonTask.then(()=>{
-      // Let both communities paint their first data before warming repository detail.
-      requestAnimationFrame(()=>requestAnimationFrame(()=>{if(reloadGate.isCurrent(gen))request();}));
-     });
-     return;
+    if(overview){
+     const source=actionsDetailSource(index,overview,cache,gen);
+     if(source.sharded||!manual){
+      const knownDetails=new Map();
+      if(manual&&view==='ubs-repo'){
+       const name=currentRepository;
+       const {result,full}=await source.read(name);
+       if(!reloadGate.isCurrent(gen))return;
+       if(full){adoptUBS(result);return;}
+       knownDetails.set(name,result.snapshots[name]);
+      }
+      const request=installActionsDetails(source,gen);
+      requestUBSDetails=request;
+      adoptUBS(window.UBSActions.project(overview),{overview:true,details:knownDetails,shardIndex:source.sharded?index:null});
+      if(view==='ubs-repo')await request(currentRepository);
+      else if(!source.sharded)tritonTask.then(()=>{
+       // Old Actions publications without shards still warm detail after first paint.
+       requestAnimationFrame(()=>requestAnimationFrame(()=>{if(reloadGate.isCurrent(gen))request();}));
+      });
+      return;
+     }
     }
     ({index,snapshots}=await readUBSActions(index,overview,cache));
    }else{
@@ -478,12 +556,20 @@ async function load(manual=false){
    if(!reloadGate.isCurrent(gen))return;
    adoptUBS({index,snapshots});
  }catch(e){
-  if(reloadGate.isCurrent(gen))failUBS(e);
+  if(!reloadGate.isCurrent(gen))return;
+  if(ubsShardIndex){
+   // Rebind the previous validated index to fresh requests. Old in-flight
+   // reads remain invalid and new responses must match the retained overview.
+   const source=actionsDetailSource(ubsShardIndex,ubsShardIndex.actions_overview,cache,gen);
+   requestUBSDetails=installActionsDetails(source,gen);
+   ubsRepositoryErrors=new Map();
+  }
+  failUBS(e);
  }finally{
   if(manual)await Promise.all([tritonTask,shellTask]);
   if(manual&&reloadGate.isCurrent(gen)){
    $('reload').disabled=false;
-   const issues=repositoryIndex?.repositories.some(entry=>entry.error?.startsWith('快照读取失败'));
+   const issues=ubsRepositoryErrors.size||repositoryIndex?.repositories.some(entry=>entry.error?.startsWith('快照读取失败'));
    $('refreshStatus').textContent=ubsStatus==='ok'&&tritonStatus==='ok'&&!issues?'快照已刷新':'刷新遇到问题，请查看页面提示';
   }
  }

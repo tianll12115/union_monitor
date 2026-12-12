@@ -37,19 +37,29 @@ def deadlines(now):
     return due
 
 
-def check_freshness(timestamps, now):
+def _timestamp(value, now):
+    stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if stamp.tzinfo is None or stamp > now + timedelta(minutes=5):
+        raise ValueError("timestamp is naive or in the future")
+    return stamp
+
+
+def check_freshness(timestamps, now, *, triton_window=None):
     errors = []
     for project, due in deadlines(now).items():
         try:
-            value = timestamps[project]
-            collected = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            if collected.tzinfo is None or collected > now + timedelta(minutes=5):
-                raise ValueError("timestamp is naive or in the future")
+            cutoff = _timestamp(timestamps[project], now)
+            if project == "triton" and triton_window is not None:
+                observed = _timestamp(triton_window.get("collected_at"), now)
+                if cutoff > observed:
+                    raise ValueError("window_end follows collected_at")
+                if "window_start" in triton_window and _timestamp(triton_window["window_start"], now) >= cutoff:
+                    raise ValueError("window_start must precede window_end")
         except (KeyError, TypeError, AttributeError, ValueError) as error:
             errors.append(f"{project}: invalid collection time ({error})")
             continue
-        if collected < due:
-            errors.append(f"{project}: last data {collected.isoformat()}, overdue planned slot {due.isoformat()}")
+        if cutoff < due:
+            errors.append(f"{project}: last data {cutoff.isoformat()}, overdue planned slot {due.isoformat()}")
     return errors
 
 
@@ -97,8 +107,13 @@ def inspect_site(site, now):
             ubs_timestamp = window.get("end_at") if isinstance(window, dict) else None
         else:
             ubs_timestamp = index.get("generated_at")
-        timestamps = {"ubs": ubs_timestamp, "triton": payload.get("collected_at")}
-        problems.extend(check_freshness(timestamps, now))
+        # Selection ends when discovery starts, even if observation finishes in
+        # a later slot. Only legacy documents with no window contract can fall
+        # back to observation time. A broken modern window must fail closed.
+        legacy = not ({"window_start", "window_end", "discovery", "e2e_metric_version"} & payload.keys())
+        observed = payload.get("collected_at")
+        timestamps = {"ubs": ubs_timestamp, "triton": observed if legacy else payload.get("window_end")}
+        problems.extend(check_freshness(timestamps, now, triton_window=None if legacy else payload))
         entries = index.get("repositories")
         if not isinstance(entries, list) or not entries:
             problems.append("ubs: no repository entries")
@@ -111,7 +126,9 @@ def inspect_site(site, now):
                                           "triton": timestamps["triton"]}, now)
                 problems.extend(f"ubs/{entry.get('name')}: {error}" for error in errors if error.startswith("ubs:"))
         return {"site": site, "checked_at": now.isoformat(), "scope": "public integrity and freshness",
-                "timestamps": timestamps, "checks": records, "problems": problems,
+                "timestamps": timestamps, "triton_collected_at": observed,
+                "triton_freshness_basis": "legacy_observation_only" if legacy else "window_end",
+                "checks": records, "problems": problems,
                 "success": not problems}
 
 
@@ -138,6 +155,8 @@ def main():
     result = "PASS" if report["success"] else "FAIL"
     lines = [f"Published dashboard health: {result}",
              "Public fingerprints and planned freshness; this is not source completeness or release promotion proof."]
+    if report.get("triton_freshness_basis") == "legacy_observation_only":
+        lines.append("Legacy Triton snapshot has no window. Only observation time was checked.")
     lines += report["problems"]
     print("\n".join(lines))
     if os.environ.get("GITHUB_STEP_SUMMARY"):

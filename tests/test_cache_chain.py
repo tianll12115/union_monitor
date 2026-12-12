@@ -23,7 +23,7 @@ from urllib.error import HTTPError, URLError
 from scripts.restore_ubs_snapshot import download, main, restore
 
 from test_bundle_verifier import (SHARED_CACHE_PATHS, fingerprint_of, run_verifier,
-                                  write_bundle)
+                                  sharded_actions_files, write_actions_files, write_bundle)
 
 A_GENERATED_AT = '2026-10-08T03:01:57+00:00'
 B_GENERATED_AT = '2026-10-09T03:01:57+00:00'
@@ -250,6 +250,56 @@ class CacheChainTests(unittest.TestCase):
         with patch('scripts.restore_ubs_snapshot.download') as fetch:
             restore(self.tmp, 'https://example.test/monitor')
         fetch.assert_not_called()
+
+    def test_actions_shards_restore_from_a_cold_site_and_reuse_a_warm_cache(self):
+        bundle = self.tmp / 'actions'
+        files = sharded_actions_files()
+        write_actions_files(bundle, files)
+        code, output = run_verifier(bundle, '--write-manifest')
+        self.assertEqual(code, 0, output)
+        manifest = (bundle / 'web/data/ubs-manifest.json').read_bytes()
+        site = self.tmp / 'site'
+        publish_site(bundle, site)
+        cold = self.tmp / 'cold'
+        code, output = run_ensure(cold, self.site_url(site))
+        self.assertEqual(code, 0, output)
+        self.assertIn('cache=0 fallback=5 mirrored=1', output)
+        for relative, body in files.items():
+            self.assertEqual((cold / 'web/data' / relative).read_bytes(), body)
+        self.assertFalse((cold / 'data/repos/actions').exists())
+        self.assertEqual((cold / 'web/data/ubs-manifest.json').read_bytes(), manifest)
+        warm = self.tmp / 'warm'
+        copy_shared(cold, warm)
+        with patch('scripts.restore_ubs_snapshot.download') as download_file:
+            restore(warm, self.site_url(site))
+        download_file.assert_not_called()
+        code, output = run_verifier(warm, '--ensure-manifest')
+        self.assertEqual(code, 0, output)
+        self.assertEqual((warm / 'web/data/ubs-manifest.json').read_bytes(), manifest)
+
+    def test_actions_shards_are_restored_when_missing_and_not_replaced_by_the_monolith(self):
+        bundle = self.tmp / 'actions'
+        files = sharded_actions_files()
+        write_actions_files(bundle, files)
+        code, output = run_verifier(bundle, '--write-manifest')
+        self.assertEqual(code, 0, output)
+        site = self.tmp / 'site'
+        publish_site(bundle, site)
+        warm = self.tmp / 'warm'
+        copy_shared(bundle, warm)
+        relative = 'repos/actions/OmniStateStore.json'
+        target = warm / 'web/data' / relative
+        target.unlink()
+        code, output = run_ensure(warm, self.site_url(site))
+        self.assertEqual(code, 0, output)
+        self.assertIn('fallback=1', output)
+        self.assertEqual(target.read_bytes(), files[relative])
+        target.unlink()
+        (site / 'data' / relative).unlink()
+        code, output = run_ensure(warm, self.site_url(site))
+        self.assertEqual(code, 1, output)
+        self.assertIn(f'missing or empty {self.site_url(site)}/data/{relative}', output)
+        self.assertTrue((warm / 'web/data/ubs-actions.json').is_file())
 
     def test_legacy_bundle_can_start_without_a_manifest_or_compat_file(self):
         old = self.tmp / 'old'

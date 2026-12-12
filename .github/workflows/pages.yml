@@ -57,6 +57,9 @@ jobs:
           restore-keys: |
             ubs-collection-v1-${{ runner.os }}-
 
+      - name: Isolate historical Triton evidence and retain identity recovery
+        run: python -B -m scripts.stage_triton_cache
+
       - name: Collect UBS GitCode Actions data
         env:
           GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}

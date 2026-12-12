@@ -1,10 +1,12 @@
-const { test, expect } = require('./error-guard');
+const { test, expect, allowError } = require('./error-guard');
 const { readFileSync } = require('node:fs');
 
 const start = Date.parse('2026-12-01T00:00:00Z');
 const end = Date.parse('2026-12-10T00:00:00Z');
 const repository = 'openeuler/ubs-engine';
 const repoId = 'gitcode:' + repository;
+const otherRepo = 'openeuler/OmniStateStore';
+const otherId = 'gitcode:' + otherRepo;
 const triton = require('../fixtures/minimal/triton.json');
 
 function snapshot(version = 'a') {
@@ -27,13 +29,36 @@ function snapshot(version = 'a') {
 
 function indexFor(data) {
   const overview = structuredClone(data);
-  for (const pr of overview.repositories[repoId].prs) {
-    delete pr.title;
-    for (const run of pr.runs) run.jobs = [];
+  for (const repo of Object.values(overview.repositories)) {
+    for (const pr of repo.prs) {
+      delete pr.title;
+      for (const run of pr.runs) run.jobs = [];
+    }
   }
   return { actions_snapshot: true, actions_overview: overview,
-    repositories: [{ name: 'ubs-engine', repository, status: 'pending' }] };
+    repositories: Object.values(data.repositories).map(({meta}) => ({
+      name: meta.repository.split('/').at(-1), repository: meta.repository, status: 'pending',
+    })) };
 }
+
+function shardedSnapshot(version) {
+  const data = snapshot(version);
+  data.repositories[otherId] = {
+    meta: {...data.repositories[repoId].meta, repository: otherRepo},
+    prs: data.repositories[repoId].prs.map(pr => ({
+      ...pr, number: pr.number + 10, repository: otherRepo, title: 'Omni title ' + pr.number,
+    })),
+  };
+  return data;
+}
+
+function shardedIndex(data) {
+  return {...indexFor(data), actions_shards: {
+    [repoId]: 'repos/actions/ubs-engine.json', [otherId]: 'repos/actions/OmniStateStore.json',
+  }};
+}
+
+const shard = (data, id) => ({...data, repositories: {[id]: data.repositories[id]}});
 
 function barrier() {
   let release;
@@ -178,4 +203,177 @@ test('a late obsolete detail response cannot overwrite a completed manual refres
   await page.locator('#repositoryRows a').click();
   await expect(page.locator('#prRows')).toContainText('PR title b42');
   await expect(page.locator('#prRows')).not.toContainText('PR title a42');
+});
+
+test('direct Actions repository and PR routes fetch just their shard and bind CSV to its snapshot', async ({ page }) => {
+  const source = shardedSnapshot('a'), tritonGate = barrier(), requests = [];
+  await serve(page, {index: () => shardedIndex(source), tritonGate, details: () => {
+    requests.push('full');
+    return source;
+  }});
+  await page.route('**/data/repos/actions/*.json', route => {
+    const name = route.request().url().split('/').at(-1);
+    requests.push(name);
+    return route.fulfill({json: shard(source, name === 'ubs-engine.json' ? repoId : otherId)});
+  });
+  await page.goto('./#projects/ubs/records?repository=ubs-engine&pr=42');
+  await expect(page.getByRole('dialog')).toContainText('Build_x86-64 evidence');
+  await page.keyboard.press('Escape');
+  const metadata = page.waitForEvent('download', file => file.suggestedFilename()==='ubs-engine-pr-summary.export.json');
+  await page.locator('#export').click();
+  const evidence = JSON.parse(readFileSync(await (await metadata).path(), 'utf8'));
+  expect(evidence.snapshot_id).toBe(source.snapshot_id);
+  expect(evidence.snapshot_fingerprint).toBe(source.snapshot_id);
+  expect(evidence.collected_at).toBe(source.collected_at);
+  expect(evidence.profile_version).toBe('ubs-actions-first-feedback-v1');
+  expect(requests).toEqual(['ubs-engine.json']);
+  tritonGate.release();
+});
+
+test('a pending shard does not block another repository and aggregate export requests full evidence once', async ({ page }) => {
+  const source = shardedSnapshot('a'), engineGate = barrier(), requests = [];
+  await serve(page, {index: () => shardedIndex(source), details: () => {
+    requests.push('full');
+    return source;
+  }});
+  await page.route('**/data/repos/actions/ubs-engine.json', async route => {
+    requests.push('engine');
+    await engineGate.ready;
+    await route.fulfill({json: shard(source, repoId)});
+  });
+  await page.route('**/data/repos/actions/OmniStateStore.json', route => {
+    requests.push('omni');
+    return route.fulfill({json: shard(source, otherId)});
+  });
+  await page.goto('./#projects/ubs/overview?state=merged');
+  await expect(page.locator('#repositoryCoverage')).toContainText('2 个 PR / 2 次执行');
+  await page.locator('[data-nav="triton"]').click();
+  await expect(page.locator('[data-role="chart"]')).toBeVisible();
+  await page.locator('[data-nav="ubs"]').click();
+  expect(requests).toEqual([]);
+
+  await page.locator('#repositoryRows a', {hasText:'ubs-engine'}).click();
+  await expect.poll(()=>requests).toEqual(['engine']);
+  await page.locator('#repositorySelect').selectOption('OmniStateStore');
+  await expect(page.locator('#prRows')).toContainText('Omni title 42');
+  const engineResponse = page.waitForResponse(response=>response.url().endsWith('/actions/ubs-engine.json'));
+  engineGate.release();
+  await engineResponse;
+  await expect(page.locator('#prRows')).toContainText('Omni title 42');
+  await page.locator('#repositorySelect').selectOption('ubs-engine');
+  await expect(page.locator('#prRows')).toContainText('PR title a42');
+  expect(requests).toEqual(['engine','omni']);
+
+  await page.locator('#backRepositories').click();
+  await page.locator('#state').selectOption('merged');
+  const download = page.waitForEvent('download', file=>file.suggestedFilename()==='repositories-summary.csv');
+  await page.locator('#exportRepositories').click();
+  const csv = readFileSync(await (await download).path(), 'utf8');
+  expect(csv).toContain('"300000","300000","1","137000","137000","1"');
+  expect(csv).not.toContain('"1200000"');
+  expect(requests).toEqual(['engine','omni','full']);
+});
+
+test('a failed aggregate export does not flag a healthy Actions shard and can be retried', async ({page}) => {
+  const source = shardedSnapshot('a');
+  let full = 0;
+  await serve(page, {index: () => shardedIndex(source), details: () => ++full === 1 ? shardedSnapshot('b') : source});
+  await page.route('**/data/repos/actions/ubs-engine.json', route => route.fulfill({json: shard(source, repoId)}));
+  await page.goto('./#projects/ubs/overview');
+  await expect(page.locator('#repositoryCoverage')).toContainText('4 个 PR');
+  await page.locator('#exportRepositories').click();
+  await expect(page.locator('.export-notice')).toContainText('完整仓库快照不可用');
+  await page.locator('#repositoryRows a', {hasText:'ubs-engine'}).click();
+  await expect(page.locator('#prRows')).toContainText('PR title a42');
+  await expect(page.locator('#loading')).toBeHidden();
+  await page.locator('#backRepositories').click();
+  const download = page.waitForEvent('download', file => file.suggestedFilename() === 'repositories-summary.export.json');
+  await page.locator('#exportRepositories').click();
+  const evidence = JSON.parse(readFileSync(await (await download).path(), 'utf8'));
+  expect(evidence.snapshot_id).toBe(source.snapshot_id);
+  expect(full).toBe(2);
+});
+
+test('a failed manual index refresh preserves access to unvisited matching shards and aggregate export', async ({page}) => {
+  const source = shardedSnapshot('a');
+  let invalid = false;
+  await serve(page, {index: () => invalid ? {} : shardedIndex(source), details: () => source});
+  await page.route('**/data/repos/actions/OmniStateStore.json', route => route.fulfill({json: shard(source, otherId)}));
+  await page.goto('./#projects/ubs/overview');
+  await expect(page.locator('#repositoryCoverage')).toContainText('4 个 PR');
+  invalid = true;
+  await page.locator('#reload').click();
+  await expect(page.locator('#refreshStatus')).toContainText('刷新遇到问题');
+  await page.locator('#repositoryRows a', {hasText:'OmniStateStore'}).click();
+  await expect(page.locator('#prRows')).toContainText('Omni title 42');
+  await expect(page.locator('#loading')).toContainText('数据未更新');
+  await page.locator('#backRepositories').click();
+  const download = page.waitForEvent('download', file => file.suggestedFilename() === 'repositories-summary.export.json');
+  await page.locator('#exportRepositories').click();
+  const evidence = JSON.parse(readFileSync(await (await download).path(), 'utf8'));
+  expect(evidence.snapshot_id).toBe(source.snapshot_id);
+  await expect(page.locator('#loading')).toContainText('数据未更新');
+  await expect(page.locator('#loading')).toBeVisible();
+});
+
+for (const status of ['missing','wrong version']) {
+  test(`a ${status} Actions shard falls back to the verified monolith`, async ({ page }) => {
+    const source = shardedSnapshot('a'), tritonGate = barrier();
+    let full = 0;
+    await serve(page, {index: () => shardedIndex(source), tritonGate, details: () => {
+      full++;
+      return source;
+    }});
+    if(status==='missing')allowError(page, error=>error.status===404 && error.url?.endsWith('/actions/ubs-engine.json'));
+    await page.route('**/data/repos/actions/ubs-engine.json', route => status==='missing'
+      ? route.fulfill({status:404}) : route.fulfill({json:shard(shardedSnapshot('b'),repoId)}));
+    await page.goto('./#projects/ubs/records?repository=ubs-engine&pr=42');
+    await expect(page.getByRole('dialog')).toContainText('PR title a42');
+    await expect(page.getByRole('dialog')).toContainText('Build_x86-64 evidence');
+    expect(full).toBe(1);
+    tritonGate.release();
+  });
+}
+
+test('manual refresh keeps current evidence until the selected new shard is ready', async ({page}) => {
+  const previous=shardedSnapshot('a'), next=shardedSnapshot('b'), pending=barrier();
+  let fresh=false, full=0;
+  await page.addInitScript(()=>{
+    const fetchSnapshot=window.fetch.bind(window);
+    window.repoModes=[];
+    window.fetch=(url,options)=>{
+      if(String(url).endsWith('/actions/ubs-engine.json'))window.repoModes.push(options.cache);
+      return fetchSnapshot(url,options);
+    };
+  });
+  await serve(page,{index:()=>shardedIndex(fresh?next:previous),details:()=>{full++;return next;}});
+  await page.route('**/data/repos/actions/ubs-engine.json',async route=>{
+    if(fresh)await pending.ready;
+    await route.fulfill({json:shard(fresh?next:previous,repoId)});
+  });
+  await page.goto('./#projects/ubs/engineering?repository=ubs-engine');
+  await expect(page.locator('#prRows')).toContainText('PR title a42');
+  fresh=true;
+  const refreshedShard=page.waitForRequest(request=>request.url().endsWith('/actions/ubs-engine.json'));
+  await page.locator('#reload').click();
+  await refreshedShard;
+  await expect(page.locator('#prRows')).toContainText('PR title a42');
+  pending.release();
+  await expect(page.locator('#prRows')).toContainText('PR title b42');
+  await expect(page.locator('#refreshStatus')).toHaveText('快照已刷新');
+  expect(await page.evaluate(()=>window.repoModes)).toEqual(['no-cache','reload']);
+  expect(full).toBe(0);
+});
+
+test('mixed-version shard and monolith fail closed while another repository remains usable', async ({page}) => {
+  const source=shardedSnapshot('a'), otherVersion=shardedSnapshot('b');
+  await serve(page,{index:()=>shardedIndex(source),details:()=>otherVersion});
+  await page.route('**/data/repos/actions/ubs-engine.json', route=>route.fulfill({json:shard(otherVersion,repoId)}));
+  await page.route('**/data/repos/actions/OmniStateStore.json', route=>route.fulfill({json:shard(source,otherId)}));
+  await page.goto('./#projects/ubs/engineering?repository=ubs-engine');
+  await expect(page.locator('#loading')).toContainText('快照版本不一致');
+  await expect(page.locator('#repoMain')).toBeHidden();
+  await page.locator('#repositorySelect').selectOption('OmniStateStore');
+  await expect(page.locator('#prRows')).toContainText('Omni title 42');
+  await expect(page.locator('#loading')).toBeHidden();
 });

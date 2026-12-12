@@ -21,7 +21,7 @@ function viewHarness(options = {}) {
   const container = node('container');
   container.querySelector = node;
   const context = {
-    ...require('../web/triton-core.js'), ...options, Units:require('../web/units.js'), Date, Intl, Blob,
+    ...require('../web/triton-core.js'), Date, ...options, Units:require('../web/units.js'), Intl, Blob,
     ResizeObserver:class { constructor(callback){this.callback=callback;observers.push(this);} observe(target){this.target=target;} disconnect(){this.disconnected=true;} },
     Metrics:{async saveCsv(rows,name){downloads.push({name,rows});return {mode:'saved',name,url:'/exports/'+name};}},
     URL:{createObjectURL(blob){downloads.push({blob});return 'blob:qualifications';},revokeObjectURL(){}},
@@ -55,6 +55,36 @@ function sample() {
     e2e_sample_eligible:false,e2e_exclusion_reason:'unresolved_pr_batch_identity',workflows:[{id:123,attempt:1,jobs:[]}],npu_jobs:[]});
   return {window_start:'2026-10-10T00:00:00Z',window_end:'2026-10-11T00:00:00Z',collected_at:'2026-10-11T00:01:00Z',batches};
 }
+
+test('a collection crossing 08:00 must not cover that slot when its 90-minute grace ends', () => {
+  let now = Date.parse('2026-10-11T09:29:59+08:00');
+  const h = viewHarness({Date: class extends Date {static now(){ return now; }}});
+  const data = {...sample(), window_end:'2026-10-11T07:25:01+08:00',collected_at:'2026-10-11T08:03:24+08:00'};
+  h.view.render(data, h.container);
+  const notice = h.node('[data-role="freshness"]');
+  assert.equal(notice.hidden, true);
+  now += 1000;
+  for (const tick of h.intervals) tick();
+  assert.equal(notice.hidden, false);
+  assert.match(notice.textContent, /数据更新已延迟/);
+  assert.match(h.node('[data-role="boundary"]').textContent, /采集完成 .*08:03/);
+  h.view.render({...data, window_end:'2026-10-11T08:00:00+08:00'}, h.container);
+  assert.equal(notice.hidden, true);
+  h.view.render({...data, batches:[]}, h.container);
+  assert.match(notice.textContent, /数据更新已延迟/);
+  h.view.deactivate();
+  assert.equal(h.intervals.size, 0);
+});
+
+test('inconsistent or unknown observation times do not look fresh or crash the view', () => {
+  const now = Date.parse('2026-10-11T09:30:00+08:00');
+  for (const collected_at of [null, 'invalid', '2026-10-11T08:03:24', '2026-10-11T07:59:59+08:00',
+      '2026-10-11T09:35:01+08:00']) {
+    const h = viewHarness({Date: class extends Date {static now(){ return now; }}});
+    h.view.render({...sample(), collected_at}, h.container);
+    assert.match(h.node('[data-role="freshness"]').textContent, /无法确认/);
+  }
+});
 
 test('TS28-006: both main charts drop the bucket median but keep P90 and the NPU P50 sample', () => {
   const data = sample();

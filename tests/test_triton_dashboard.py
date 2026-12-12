@@ -57,6 +57,13 @@ def run(run_id, name, sha, created, updated, status="completed", conclusion="suc
     }
 
 
+def discovery_page(path, rows):
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+    lower, upper = map(dt, query["created"][0].split(".."))
+    matched = [row for row in rows if lower <= dt(row["created_at"]) <= upper]
+    return {"total_count": len(matched), "workflow_runs": matched}, {}
+
+
 class GitHubRetryTests(unittest.TestCase):
     class _Response:
         headers = {"Content-Type": "application/json"}
@@ -69,6 +76,97 @@ class GitHubRetryTests(unittest.TestCase):
 
         def read(self):
             return b'{"ok": true}'
+
+    def test_collection_owns_a_scoped_session_and_closes_it_on_discovery_failure(self):
+        from unittest.mock import Mock
+
+        session = Mock()
+        with tempfile.TemporaryDirectory() as temp, patch.object(dashboard, "EVIDENCE", Path(temp)), \
+                patch("triton.dashboard.HTTPSGetSession", return_value=session) as create:
+            session.open.side_effect = RuntimeError("unavailable")
+            with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                collect(72, "2026-11-01T00:00:00Z")
+        create.assert_called_once_with("api.github.com", timeout=45)
+        session.close.assert_called_once_with()
+        self.assertEqual(session.open.call_args.args[0].host, "api.github.com")
+
+    def test_same_origin_session_preserves_gzip_and_keeps_graphql_and_auth_separate(self):
+        from unittest.mock import Mock
+
+        class Response(io.BytesIO):
+            headers = {"Content-Encoding": "gzip", "Link": '<next>; rel="next"'}
+
+        session = Mock()
+        session.open.return_value = Response(gzip.compress(b'{"ok": true}'))
+        api = GitHub(session=session)
+        api.token = "test-token"
+        with patch("triton.dashboard.urllib.request.urlopen", return_value=self._Response()) as fallback, \
+                patch("triton.dashboard.time.sleep"):
+            data, headers = api.get("/actions/runs")
+            self.assertTrue(data["ok"])
+            self.assertEqual(headers["Link"], '<next>; rel="next"')
+            fallback.assert_not_called()
+            self.assertTrue(api.get("https://api.github.com/graphql", {"query": "query {}"})[0]["ok"])
+            self.assertEqual(fallback.call_args.args[0].get_method(), "POST")
+            self.assertEqual(fallback.call_args.args[0].get_header("Authorization"), "Bearer test-token")
+            self.assertNotIn("Authorization", fallback.call_args.args[0].headers)
+            with self.assertRaisesRegex(RuntimeError, "origin"):
+                api.get("https://other.example/path")
+        self.assertEqual(session.open.call_count, 1)
+        self.assertEqual(fallback.call_count, 1)
+        self.assertEqual(api.calls, 2)
+
+    def test_exhausted_quota_prevents_any_new_worker_request(self):
+        from unittest.mock import Mock
+
+        session = Mock()
+        api = GitHub(session=session)
+        session.open.side_effect = urllib.error.HTTPError("https://api.github.com", 403, "limited",
+            {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1100"}, None)
+        with patch("triton.dashboard.time.time", return_value=1000):
+            for i in range(12):
+                with self.assertRaisesRegex(RuntimeError, "配额"):
+                    api.get(f"/actions/runs/{i}")
+        self.assertEqual(api.calls, 1)
+        self.assertEqual(session.open.call_count, 1)
+
+    def test_denied_requests_and_unusable_reset_deadlines_stop_all_peer_requests(self):
+        from unittest.mock import Mock
+
+        for headers in ({}, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "not-a-number"}):
+            with self.subTest(headers=headers):
+                session = Mock()
+                api = GitHub(session=session)
+                session.open.side_effect = urllib.error.HTTPError("https://api.github.com", 403, "denied", headers, None)
+                for path in ("/actions/runs/1", "/actions/runs/2"):
+                    with self.assertRaisesRegex(RuntimeError, "配额|拒绝访问"):
+                        api.get(path)
+                self.assertEqual(session.open.call_count, 1)
+
+    def test_short_rate_limit_waits_are_shared_and_reset_deadline_is_respected(self):
+        from unittest.mock import Mock
+
+        for headers, expected in (({"Retry-After": "4"}, 4),
+                                  ({"Retry-After": "2", "X-RateLimit-Remaining": "0",
+                                    "X-RateLimit-Reset": "1008"}, 10),
+                                  ({}, 60)):
+            with self.subTest(headers=headers):
+                session = Mock()
+                api = GitHub(session=session)
+                session.open.side_effect = [
+                    urllib.error.HTTPError("https://api.github.com", 429, "limited", headers, None),
+                    self._Response(),
+                ]
+                clock = [1000.0]
+                def sleep(seconds):
+                    clock[0] += seconds
+
+                with patch("triton.dashboard.time.time", return_value=1000), \
+                        patch("triton.dashboard.time.monotonic", side_effect=lambda: clock[0]), \
+                        patch("triton.dashboard.time.sleep", side_effect=sleep):
+                    self.assertTrue(api.get("/actions/runs")[0]["ok"])
+                self.assertEqual(clock[0], 1000 + expected)
+                self.assertEqual(api.calls, 2)
 
     def test_transient_urlerror_is_retried_until_success(self):
         gh = GitHub()
@@ -595,11 +693,9 @@ class CollectWindowTests(unittest.TestCase):
             paths.append(url)
             if re.search(r"/attempts/\d+$", url):
                 return {**inside, "run_attempt": 1, "run_started_at": inside["created_at"], "updated_at": inside["created_at"]}, {}
-            if url.endswith("per_page=1"):
-                return {"total_count": len(runs), "workflow_runs": runs}, {}
             if "/jobs" in url:
                 return {"total_count": 0, "jobs": []}, {}
-            return {"workflow_runs": runs}, {}
+            return discovery_page(url, runs)
 
         tmp = Path(tempfile.mkdtemp(prefix="triton-collect-"))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
@@ -699,13 +795,11 @@ class AttemptEnumerationTests(unittest.TestCase):
                 return {**run, "run_attempt": attempt, "run_started_at": min(starts) if starts else None,
                         "updated_at": max(ends) if ends else None,
                         "conclusion": "failure" if any(j.get("conclusion") == "failure" for j in jobs) else "success"}, {}
-            if url.endswith("per_page=1"):
-                return {"total_count": 1, "workflow_runs": [run]}, {}
             if "/jobs" in url:
                 attempt = int(re.search(r"/attempts/(\d+)/jobs", url).group(1))
                 jobs = jobs_by_attempt[attempt]
                 return {"total_count": len(jobs), "jobs": jobs}, {}
-            return {"total_count": 1, "workflow_runs": [run]}, {}
+            return discovery_page(url, [run])
 
         tmp = Path(tempfile.mkdtemp(prefix="triton-attempts-"))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
@@ -769,11 +863,9 @@ class AttemptEnumerationTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
 
         def fake_get(self, url):
-            if url.endswith("per_page=1"):
-                return {"total_count": 1, "workflow_runs": [run]}, {}
             if "/jobs" in url:
                 return {"total_count": 0, "jobs": []}, {}
-            return {"workflow_runs": [run]}, {}
+            return discovery_page(url, [run])
 
         def fake_resolve(*args, **kwargs):
             raise ValueError("PR identity unresolved/ambiguous: {'matches': []}")
@@ -824,11 +916,9 @@ class CoverageLedgerMigrationTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
 
         def fake_get(self, url):
-            if url.endswith("per_page=1"):
-                return {"total_count": 1, "workflow_runs": [run_row]}, {}
             if "/jobs" in url:
                 return {"total_count": 0, "jobs": []}, {}
-            return {"workflow_runs": [run_row]}, {}
+            return discovery_page(url, [run_row])
 
         pr_fields = {"pr": 42, "pr_url": "https://github.com/example/pull/42",
                      "pr_title": "Ledger", "base_branch": "main", "head_sha": "abc",
@@ -861,9 +951,7 @@ class CoverageLedgerMigrationTests(unittest.TestCase):
         (tmp / "enriched-runs.json").write_text(json.dumps(previous), encoding="utf-8")
 
         def fake_get(self, url):
-            if url.endswith("per_page=1"):
-                return {"total_count": 0, "workflow_runs": []}, {}
-            return {"workflow_runs": []}, {}
+            return discovery_page(url, [])
 
         recovered = {"pr": 99, "pr_url": "https://github.com/example/pull/99",
                      "pr_title": "Recovered", "base_branch": "main", "head_sha": "def",

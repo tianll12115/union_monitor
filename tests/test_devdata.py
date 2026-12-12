@@ -108,6 +108,41 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual((self.web_data / "ubs-actions.json").read_bytes(), resources[base + "ubs-actions.json"])
         self.assertFalse((self.root_data / "snapshot.json").exists())
 
+    def test_online_actions_devdata_recreates_repository_shards_without_extra_network_reads(self):
+        from monitor.publish_ubs_actions import overview_snapshot, repository_snapshot
+
+        base = self.SITE + "/data/"
+        identity = "gitcode:openeuler/ubs-engine"
+        relative = "repos/actions/ubs-engine.json"
+        snapshot = {"project_id": "ubs", "collector": "gitcode-actions-v1", "errors": [],
+                    "snapshot_id": "0" * 64, "collected_at": "2026-12-12T00:08:00Z",
+                    "window": {"start_at": "2026-12-11T00:00:00Z", "end_at": "2026-12-12T00:00:00Z"},
+                    "repositories": {identity: {"prs": [], "meta": {"repository": "openeuler/ubs-engine"}}}}
+        index = {"actions_snapshot": True, "actions_overview": overview_snapshot(snapshot),
+                 "actions_shards": {identity: relative},
+                 "repositories": [{"name": "ubs-engine", "repository": "openeuler/ubs-engine"}]}
+        sources = {base + "repositories.json": json.dumps(index).encode(),
+                   base + "ubs-actions.json": json.dumps(snapshot).encode(),
+                   base + "triton.json": (self.FIXTURES / "triton.json").read_bytes()}
+        with patch.object(devdata, "fetch", side_effect=sources.__getitem__) as fetch:
+            devdata.run_online(self.SITE, base + "triton.json", [])
+        self.assertCountEqual([call.args[0] for call in fetch.call_args_list], sources)
+        self.assertEqual(json.loads((self.web_data / relative).read_bytes()), repository_snapshot(snapshot, identity))
+
+        index["actions_shards"][identity] = "wrong.json"
+        sources[base + "repositories.json"] = json.dumps(index).encode()
+        with patch.object(devdata, "fetch", side_effect=sources.__getitem__), \
+                self.assertRaisesRegex(DevDataError, "actions_shards"):
+            devdata.run_online(self.SITE, base + "triton.json", [])
+
+        index["actions_shards"][identity] = relative
+        sources[base + "repositories.json"] = json.dumps(index).encode()
+        snapshot["snapshot_id"] = "1" * 64
+        sources[base + "ubs-actions.json"] = json.dumps(snapshot).encode()
+        with patch.object(devdata, "fetch", side_effect=sources.__getitem__), \
+                self.assertRaisesRegex(DevDataError, "does not match the versioned overview"):
+            devdata.run_online(self.SITE, base + "triton.json", [])
+
     def test_explicit_json_url_writes_the_complete_triton_payload(self):
         url = "https://example.test/custom/triton.json?revision=1"
         with patch.object(devdata, "fetch", side_effect=self.resources(triton_url=url).__getitem__):

@@ -1,4 +1,6 @@
 import csv
+import gzip
+import io
 import json
 import re
 import shutil
@@ -86,6 +88,34 @@ class GitHubRetryTests(unittest.TestCase):
         self.assertEqual(calls["n"], 3)
         self.assertEqual(gh.calls, 3)
         self.assertEqual(data, {"ok": True})
+
+    def test_gzip_transport_preserves_json_and_pagination_headers(self):
+        compressed = gzip.compress(b'{"workflow_runs":[],"total_count":0}')
+
+        class Response(io.BytesIO):
+            headers = {"Content-Encoding": "gzip", "Link": '<next>; rel="next"'}
+
+        def fake_open(request, timeout):
+            self.assertEqual(request.get_header("Accept-encoding"), "gzip")
+            self.assertEqual(timeout, 45)
+            return Response(compressed)
+
+        github = GitHub()
+        with patch("triton.dashboard.urllib.request.urlopen", fake_open):
+            payload, headers = github.get("/actions/runs")
+        self.assertEqual(payload, {"workflow_runs": [], "total_count": 0})
+        self.assertEqual(headers["Link"], '<next>; rel="next"')
+        self.assertEqual(github.calls, 1)
+
+    def test_truncated_gzip_retries_then_terminates_at_the_limit(self):
+        class Response(io.BytesIO):
+            headers = {"Content-Encoding": "gzip"}
+
+        truncated = gzip.compress(b'{"ok":true}')[:-4]
+        github = GitHub()
+        with patch("triton.dashboard.urllib.request.urlopen", side_effect=lambda *a, **k: Response(truncated)),                 patch("triton.dashboard.time.sleep"), self.assertRaises(EOFError):
+            github.get("/actions/runs")
+        self.assertEqual(github.calls, 4)
 
     def test_transient_urlerror_exhausts_retries_then_raises(self):
         gh = GitHub()

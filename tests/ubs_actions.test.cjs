@@ -24,6 +24,24 @@ test('rejects incomplete or mismatched Actions snapshots', () => {
   assert.equal(actions.validSnapshot(payload), false);
 });
 
+test('only a valid same-version Actions overview can pair with a full snapshot', () => {
+  const start = '2026-11-07T07:30:00+08:00', end = '2026-12-07T07:30:00+08:00';
+  const repo = 'openeuler/ubs-engine';
+  const repositories = [{repository: repo}];
+  const overview = {project_id: 'ubs', collector: 'gitcode-actions-v1', collected_at: end,
+    snapshot_id: 'a'.repeat(64), window: {start_at: start, end_at: end}, errors: [],
+    repositories: {['gitcode:'+repo]: {meta: {profile: 'ubs-actions-first-feedback-v1', repository: repo,
+      start_ms: Date.parse(start), end_ms: Date.parse(end), expected_prs: 0, collected_prs: 0}, prs: []}}};
+  assert.equal(actions.overviewOf({repositories, actions_overview: overview}), overview);
+  assert.equal(actions.overviewOf({repositories}), null);
+  assert.equal(actions.overviewOf({repositories, actions_overview: {...overview, snapshot_id: 'invalid'}}), null);
+  assert.equal(actions.overviewOf({repositories, actions_overview: {...overview, repositories: {['gitcode:'+repo]: null}}}), null);
+  assert.equal(actions.sameSnapshot(overview, structuredClone(overview)), true);
+  assert.equal(actions.sameSnapshot(overview, {...overview, snapshot_id: 'b'.repeat(64)}), false);
+  assert.equal(actions.sameSnapshot(overview, {...overview, collected_at: start}), false);
+  assert.equal(actions.sameSnapshot(overview, {...overview, window: {...overview.window, end_at: start}}), false);
+});
+
 test('projects Actions data onto existing repository and PR views without choosing a later run', () => {
   const run = (id, elapsed) => ({id, start_ms: 1000, end_ms: 1000 + elapsed, status: 'failed', jobs: []});
   const pr = make(9, 100, 900, run('first', 20));

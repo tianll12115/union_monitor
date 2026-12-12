@@ -94,6 +94,35 @@ class BundleVerifierTests(unittest.TestCase):
         manifest = json.loads((web / 'ubs-manifest.json').read_text('utf-8'))
         self.assertIn('ubs-actions.json', manifest['files'])
 
+    def test_actions_overview_must_match_the_full_snapshot_before_publishing(self):
+        from monitor.publish_ubs_actions import overview_snapshot
+
+        write_bundle(self.tmp, mirrors=False)
+        web = self.tmp / 'web' / 'data'
+        index_path = web / 'repositories.json'
+        index = json.loads(index_path.read_bytes())
+        index['actions_snapshot'] = True
+        snapshot = {
+            'project_id': 'ubs', 'collector': 'gitcode-actions-v1', 'errors': [],
+            'snapshot_id': 'a' * 64, 'collected_at': '2026-10-09T00:00:00Z',
+            'window': {'start_at': '2026-10-08T00:00:00Z', 'end_at': '2026-10-09T00:00:00Z'},
+            'repositories': {'gitcode:' + row['repository']: {'prs': [], 'meta': {}}
+                             for row in index['repositories']},
+        }
+        actions_path = web / 'ubs-actions.json'
+        actions_path.write_text(json.dumps(snapshot), 'utf-8')
+        index['actions_overview'] = overview_snapshot(snapshot)
+        index_path.write_text(json.dumps(index), 'utf-8')
+        self.assertEqual(verify_in_process(self.tmp)[0], 0)
+        for update in ({'window': {}}, {'snapshot_id': None}, {'repositories': {
+            key: {'meta': {}} for key in snapshot['repositories']
+        }}):
+            with self.subTest(update=update):
+                actions_path.write_text(json.dumps({**snapshot, **update}), 'utf-8')
+                code, logs = verify_in_process(self.tmp)
+                self.assertEqual(code, 1)
+                self.assertIn('not a complete UBS Actions snapshot', logs)
+
     def test_consistent_bundle_passes_with_fingerprint(self):
         write_bundle(self.tmp)
         code, out = run_verifier(self.tmp)

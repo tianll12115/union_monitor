@@ -4,7 +4,9 @@ import threading
 import unittest
 import urllib.request
 import urllib.error
+from contextlib import closing
 from functools import partial
+from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from serve import Handler
@@ -21,6 +23,32 @@ class ExportTest(unittest.TestCase):
         return urllib.request.urlopen(urllib.request.Request(self.origin+'/api/export',data=json.dumps({'name':name,'csv':'\ufeff"PR","标题"\r\n"1","测试"'}).encode(),headers={'Content-Type':'application/json','Origin':origin or self.origin}),timeout=5)
     def post_sidecar(self,name,content):
         return urllib.request.urlopen(urllib.request.Request(self.origin+'/api/export',data=json.dumps({'name':name,'content':content,'kind':'sidecar'}).encode(),headers={'Content-Type':'application/json','Origin':self.origin}),timeout=5)
+    def test_dashboard_and_export_reuse_the_same_local_connection(self):
+        (Path(self.tmp.name) / 'index.html').write_bytes(b'<h1>Dashboard</h1>')
+        with closing(HTTPConnection('127.0.0.1', self.server.server_port, timeout=5)) as connection:
+            connection.request('GET', '/index.html')
+            page = connection.getresponse()
+            self.assertEqual(page.version, 11)
+            self.assertEqual(page.read(), b'<h1>Dashboard</h1>')
+            self.assertEqual(page.headers['Cache-Control'], 'no-store')
+            socket = connection.sock
+            self.assertIsNotNone(socket)
+
+            content = '\ufeff"PR"\r\n"1"'
+            connection.request('POST', '/api/export', json.dumps({'name': 'result.csv', 'csv': content}),
+                               {'Content-Type': 'application/json', 'Origin': self.origin})
+            export = connection.getresponse()
+            self.assertEqual(export.status, 201)
+            destination = json.load(export)['url']
+            self.assertIs(connection.sock, socket)
+
+            connection.request('GET', destination)
+            download = connection.getresponse()
+            self.assertEqual(download.status, 200)
+            self.assertEqual(download.read(), content.encode('utf-8'))
+            self.assertIn('attachment', download.headers['Content-Disposition'])
+            self.assertIs(connection.sock, socket)
+
     def test_csv_export_is_saved_and_readable(self):
         try:
             with self.post('ubs-engine-pr-summary.csv') as r:d=json.load(r)

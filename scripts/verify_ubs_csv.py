@@ -263,7 +263,7 @@ APP_CONTRACTS = (
     ('pr_filename', "download([heads,...rows],currentRepository+'-pr-summary.csv',versionedMeta('L 记录（PR）','当前筛选 PR',filtered.length,'条'))"),
     ('repo_heads', "const heads=['仓库','采集状态','纳入跨仓汇总','采集时间','PR数','开启','合入','关闭','有效代表PR数','覆盖率','E2E平均ms','E2EP90ms','E2E有效PR数']"),
     ('repo_ms_heads', "for(const k of ['x86','ARM','DT'])heads.push(k+'总耗时平均ms',k+'总耗时P90ms',k+'有效PR数')"),
-    ('repo_source', 'const rows=crossRows().map(r=>{'),
+    ('repo_source', 'const rows=crossRows(state,sort).map(r=>{'),
     ('repo_filename', "download([heads,...rows],'repositories-summary.csv',versionedMeta('S 分析汇总','九仓跨仓汇总',rows.length,'仓'))"),
     ('batch_heads', "const rows=[['仓库','PR','trigger','E2E结果','触发类型','SHA','请求时间','E2E ms','Jenkins ms','有效E2E批次','用于PR效率汇总','子任务','子任务结果','排队ms','执行ms','总计ms','数据问题']]"),
     ('batch_task_expansion', 'for(const j of b.children.length?b.children:[{}])'),

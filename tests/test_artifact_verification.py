@@ -10,6 +10,7 @@
 """
 import csv
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -141,6 +142,11 @@ class CommittedReportTest(unittest.TestCase):
         self.assertEqual(entry['window']['window_start'], '2026-10-06T00:13:06Z')
         self.assertEqual(entry['window']['window_end'], '2026-10-09T00:13:06Z')
         self.assertEqual(entry['window']['collected_at'], '2026-10-09T00:17:38.669255Z')
+
+    def test_immutable_fixture_disables_checkout_line_ending_conversion(self):
+        relative = FREEZE_PATH.relative_to(ROOT).as_posix()
+        attributes = subprocess.check_output(['git', 'check-attr', 'text', '--', relative], cwd=ROOT, text=True)
+        self.assertEqual(attributes.strip(), relative + ': text: unset')
 
     def test_ac04_deployment_sections(self):
         deployment = self.report['ac04_deployment']

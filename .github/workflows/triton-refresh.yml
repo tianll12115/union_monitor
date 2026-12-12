@@ -110,6 +110,7 @@ jobs:
           path: |
             web/data/triton-manifest.json
             web/data/ubs-manifest.json
+            web/data/catalog.json
 
   deploy:
     needs: build
@@ -152,4 +153,4 @@ jobs:
           path: web/data
 
       - name: Verify published data (REQ-022)
-        run: python -X utf8 -m triton.verify_deployment "${{ needs.deploy.outputs.page_url }}"
+        run: python -X utf8 -m triton.verify_deployment "${{ needs.deploy.outputs.page_url }}" --catalog web/data/catalog.json

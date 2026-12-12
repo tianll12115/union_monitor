@@ -75,16 +75,28 @@
     if (expected && (expected.length !== repos.length || expected.some(entry =>
       !Object.hasOwn(snapshot.repositories || {}, 'gitcode:' + entry.repository)))) return false;
     return repos.length > 0 && repos.every(([id, repo]) =>
-      'gitcode:' + repo.meta?.repository === id &&
+      'gitcode:' + repo?.meta?.repository === id &&
       repo.meta.profile === 'ubs-actions-first-feedback-v1' &&
       repo.meta.start_ms === start && repo.meta.end_ms === end &&
       Array.isArray(repo.prs) && repo.prs.length === repo.meta.expected_prs &&
       repo.prs.length === repo.meta.collected_prs &&
-      repo.prs.every(pr => pr.repository === repo.meta.repository && pr.feedback &&
-        Array.isArray(pr.runs) && pr.runs.every(run => Array.isArray(run.jobs))));
+      repo.prs.every(pr => pr?.repository === repo.meta.repository && pr.feedback &&
+        Array.isArray(pr.runs) && pr.runs.every(run => Array.isArray(run?.jobs) &&
+          run.id != null && (run.number != null || typeof run.id === 'string'))));
   }
 
-  const api = {validSnapshot, project};
+  function overviewOf(index) {
+    const overview = index.actions_overview;
+    return typeof overview?.snapshot_id === 'string' && /^[a-f0-9]{64}$/.test(overview.snapshot_id)
+      && validSnapshot(overview, index.repositories) ? overview : null;
+  }
+
+  function sameSnapshot(overview, full) {
+    return overview.snapshot_id === full.snapshot_id && overview.collected_at === full.collected_at
+      && overview.window.start_at === full.window.start_at && overview.window.end_at === full.window.end_at;
+  }
+
+  const api = {validSnapshot, project, overviewOf, sameSnapshot};
   if (typeof module !== 'undefined') module.exports = api;
   else root.UBSActions = api;
 })(typeof window !== 'undefined' ? window : globalThis);

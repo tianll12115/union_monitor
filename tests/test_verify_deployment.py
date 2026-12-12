@@ -1,5 +1,7 @@
 import hashlib, json, os, shutil, tempfile, unittest, urllib.error
+from contextlib import redirect_stdout
 from datetime import datetime
+from io import StringIO
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
@@ -231,6 +233,62 @@ class VerifyDeploymentTests(unittest.TestCase):
                                 "--ubs-manifest", str(self.ubs_manifest)]):
             self.assertEqual(verify_main(), 1)
 
+    def cli_arguments(self, *flags):
+        return ["verify_deployment", SITE, "--triton-manifest", str(self.triton_manifest),
+                "--ubs-manifest", str(self.ubs_manifest), *flags]
+
+    def test_legacy_cli_without_expected_catalog_skips_the_catalog(self):
+        fake_fetch, calls = self.publish()
+        with patch("sys.argv", self.cli_arguments()), patch("triton.verify_deployment.fetch", fake_fetch), \
+             redirect_stdout(StringIO()) as output:
+            self.assertEqual(verify_main(), 0)
+        self.assertNotIn(SITE + "/data/catalog.json", calls)
+        self.assertNotIn('"catalog"', output.getvalue())
+
+    def test_cli_records_the_exact_published_catalog(self):
+        catalog = self.tmp / "catalog.json"
+        body = b'{"projects":[{"project_id":"ubs"}]}\n'
+        catalog.write_bytes(body)
+        fake_fetch, calls = self.publish(**{"catalog.json": body})
+        summary = self.tmp / "summary.md"
+        with patch("sys.argv", self.cli_arguments("--catalog", str(catalog))), \
+             patch("triton.verify_deployment.fetch", fake_fetch), \
+             patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}), \
+             redirect_stdout(StringIO()) as output:
+            self.assertEqual(verify_main(), 0)
+        url = SITE + "/data/catalog.json"
+        self.assertEqual(calls.count(url), 1)
+        digest = hashlib.sha256(body).hexdigest()
+        receipt = json.loads(output.getvalue().removeprefix("[verify-deployment] PASS "))
+        self.assertEqual(receipt["catalog"], {"file": "catalog.json", "url": url, "sha256": digest})
+        self.assertIn(digest, summary.read_text("utf-8"))
+
+    def test_cli_fails_for_a_missing_or_stale_published_catalog(self):
+        catalog = self.tmp / "catalog.json"
+        body = b'{"projects":[{"project_id":"ubs"}]}'
+        catalog.write_bytes(body)
+        for overrides, reason in (({}, "404"), ({"catalog.json": body + b"\n"}, "sha256")):
+            with self.subTest(reason=reason):
+                fake_fetch, calls = self.publish(**overrides)
+                with patch("sys.argv", self.cli_arguments("--catalog", str(catalog))), \
+                     patch("triton.verify_deployment.fetch", fake_fetch), \
+                     patch("triton.verify_deployment.time.sleep") as backoff, \
+                     redirect_stdout(StringIO()) as output:
+                    self.assertEqual(verify_main(), 1)
+                url = SITE + "/data/catalog.json"
+                self.assertIn(url, output.getvalue())
+                self.assertIn(reason, output.getvalue())
+                self.assertEqual(calls.count(url), RETRIES)
+                self.assertEqual(backoff.call_count, RETRIES - 1)
+
+    def test_cli_refuses_a_missing_expected_catalog_before_fetching(self):
+        catalog = self.tmp / "missing-catalog.json"
+        with patch("sys.argv", self.cli_arguments("--catalog", str(catalog))), \
+             patch("triton.verify_deployment.fetch") as fetch, redirect_stdout(StringIO()) as output:
+            self.assertEqual(verify_main(), 1)
+        fetch.assert_not_called()
+        self.assertIn("catalog missing", output.getvalue())
+
     def test_both_workflows_wire_post_deploy_verification(self):
         # REQ-022 (F12): both release workflows verify published data against this build.
         root = Path(__file__).resolve().parents[1]
@@ -241,6 +299,9 @@ class VerifyDeploymentTests(unittest.TestCase):
             self.assertIn("needs: deploy", text, name)
             self.assertIn("page_url: ${{ steps.deployment.outputs.page_url }}", text, name)
             self.assertIn("needs.deploy.outputs.page_url", text, name)
+            artifact = text.split("- name: Upload deployment manifests", 1)[1].split("\n  deploy:", 1)[0]
+            self.assertIn("            web/data/catalog.json", artifact, name)
+            self.assertIn("--catalog web/data/catalog.json", text, name)
 
     def qualification_manifest(self):
         sidecar = json.dumps({'schema_version': 1, 'metric': 'triton_commit_attempt_e2e',

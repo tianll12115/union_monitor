@@ -5,6 +5,7 @@ let snapshot,filtered=[],batchList=[],page=1,view='ubs',detailPR=null,detailRepo
 let migrationNotice=null;
 
 const reloadGate=Metrics.createReloadGate();
+let ubsOverviewOnly=false, requestUBSDetails=null;
 function num(n,d=2){return Units.number(n,d);}
 const date=Units.shanghaiDate;
 function minute(ms){return Units.minutesValue(ms);}
@@ -242,7 +243,7 @@ function applyProjectRoute(route){
   applyRoute({domain:'ubs',...(repository?{repo:repository}:{})});
   let scopeNotice=null;
   if((urlFrom!=null||urlTo!=null||urlBranch!=null)&&snapshot){const meta=snapshot.meta||{};const ok=(urlFrom==null||meta.start_ms===urlFrom)&&(urlTo==null||meta.end_ms===urlTo)&&(urlBranch==null||meta.branch===urlBranch);if(!ok)scopeNotice='URL 中的时间范围或分支与当前快照不符（快照可能已更新），已按当前快照显示。';}
-  if(pendingPr!=null){if(snapshot&&snapshot.prs.some(p=>p.number===pendingPr))openDetail(pendingPr,pendingBatch??null,true);else{$('notice').hidden=false;$('notice').textContent='未找到该 PR 详情（可能已过期或不存在），已返回记录列表。';}}
+  if(pendingPr!=null){if(snapshot&&snapshot.prs.some(p=>p.number===pendingPr))openDetail(pendingPr,pendingBatch??null,true);else if(snapshot||(!ubsOverviewOnly&&ubsStatus!=='loading')){$('notice').hidden=false;$('notice').textContent='未找到该 PR 详情（可能已过期或不存在），已返回记录列表。';}}
   else{closeDetailContext();if(scopeNotice){$('notice').hidden=false;$('notice').textContent=scopeNotice;}}
  }
  /* TS28-008 AC1: a repeated `branch` is a legitimate multi-branch selection
@@ -264,7 +265,7 @@ function applyRoute(route){
  view=ubs?(repo?'ubs-repo':'ubs'):domain;
  if(repo)currentRepository=r.repo;
   if(view!==prevView||(repo&&prevRepo!==currentRepository))filterUndo=null;
-  snapshot=repositorySnapshots[currentRepository]||null;
+  snapshot=ubsOverviewOnly?null:repositorySnapshots[currentRepository]||null;
   /* TA-007: 重入同一 Triton 路由（如 Triton 数据与 UBS 索引先后到达各触发一次 navigate）
      不得关闭刚由深链接打开的详情；真正离开 triton 或切换 repo 时才关闭。 */
   if(!(prevView==='triton'&&domain==='triton')&&(detailPR||$('detail').open)&&(domain!=='ubs'||!repo||currentRepository!==detailRepo))closeDetailContext();if(!Router.keepPRPage(prevRepo,view,currentRepository))page=1;
@@ -312,18 +313,25 @@ function applyRoute(route){
     }else if(tritonStatus==='failed')$('footerMeta').textContent='TRITON 数据读取失败';
     else $('footerMeta').textContent='';
   }else if(cross&&!repositoryIndex)$('footerMeta').textContent='';
- $('repositoryStatus').textContent=repo?(entry?repositoryState(entry,snapshot):''):'';
+ $('repositoryStatus').textContent=repo?(ubsOverviewOnly?'总览已读取':entry?repositoryState(entry,snapshot):''):'';
  if(ubs&&!cross&&!repositoryIndex){$('notice').textContent=ubsStatus==='failed'?'仓库索引未读取，UBS 视图暂不可用':'';$('notice').hidden=ubsStatus!=='failed';}
   else{$('notice').hidden=!ubs||cross||(!entry?.error&&entry?.status==='success'&&snapshot?.meta.start_ms===repositoryIndex?.start_ms&&snapshot?.meta.end_ms===repositoryIndex?.end_ms);$('notice').textContent=ubs?(entry?[repositoryState(entry,snapshot),entry.error].filter(Boolean).join(' · '):'未找到仓库'):'';}
   if(migrationNotice){if(migrationNotice.domain===domain){$('notice').hidden=false;$('notice').textContent=migrationNotice.text;}else migrationNotice=null;}
   $('loading').hidden=!ubs||(cross?!!repositoryIndex:!!snapshot);
   if(ubs&&ubsIndexError){
     $('loading').hidden=false;
-    $('loading').textContent=repositoryIndex
+    $('loading').textContent=ubsOverviewOnly
+      ? '无法读取仓库明细：'+ubsIndexError+'。总览仍可查看，请重新加载快照。'
+      : repositoryIndex
       ? '重新加载快照失败：'+ubsIndexError+'。当前仍显示 '+freshnessText()+' 采集的快照，数据未更新。'
       : '无法读取看板：'+ubsIndexError+'。请重新加载快照。';
   }
-  if(ubs&&!cross&&!snapshot&&repositoryIndex){$('loading').textContent=entry?.status==='failed'?'该仓库'+(entry.error||'数据不可用')+'。其他仓库与 Triton 数据不受影响。':'该仓库尚无可用快照。可查看其他仓库，或稍后重新加载。';for(const id of ['repoMain'])$(id).hidden=true;$('footerMeta').textContent=currentRepository+(entry?.status==='failed'?' · 快照读取失败':' · 未获取数据');}
+  if(repo&&!snapshot&&repositoryIndex){
+    if(!ubsIndexError)$('loading').textContent=ubsOverviewOnly?'正在读取完整的仓库快照…':entry?.status==='failed'?'该仓库'+(entry.error||'数据不可用')+'。其他仓库与 Triton 数据不受影响。':'该仓库尚无可用快照。可查看其他仓库，或稍后重新加载。';
+    $('repoMain').hidden=true;
+    $('footerMeta').textContent=currentRepository+(ubsIndexError||entry?.status==='failed'?' · 快照读取失败':' · 未获取数据');
+    if(ubsOverviewOnly)requestUBSDetails?.();
+  }
  if(repo&&snapshot){
   renderRepoAnalysis();
   renderEntityChrome();
@@ -333,13 +341,26 @@ function applyRoute(route){
 }
 function repositoryState(entry,snap){if(!snap)return entry.status==='failed'?'未获取数据 · 采集失败':'未获取数据 · 待采集';const stale=snap.meta.start_ms!==repositoryIndex.start_ms||snap.meta.end_ms!==repositoryIndex.end_ms;if(stale)return '过期快照 · 不计跨仓汇总';return ({success:'采集完成',partial:'部分采集 · 需关注',failed:'采集失败 · 保留快照',pending:'待采集'})[entry.status]||entry.status;}
 function kpiHTML(prs){const actions=repositoryIndex?.actions_snapshot;const firstPass=actions?Metrics.stats(prs.map(p=>p.feedback?.pass_ms)).p90:null;const z=Metrics.statsWithP50(prs.map(p=>Metrics.prMetrics(p).e2e_ms)),exec=prs.reduce((n,p)=>n+(p.batches||[]).length,0);return `<article class="kpi kpi-primary" data-metric="ubs_representative_e2e"><div class="kpi-label">${actions?'首次门禁反馈':'代表门禁 E2E'}</div><div class="kpi-value">${minute(z.p90)}<em>P90 · 分钟</em></div><div class="kpi-aux"><span>P50 ${minute(z.p50)}</span><span>有效 ${z.n}/${prs.length} PR</span>${actions?'<span>首次通过 P90 '+minute(firstPass)+' 分钟</span>':''}</div><small>${actions?'PR 创建至首次明确通过或失败':'每 PR 取最长合格 E2E'} · 已观测 ${prs.length} 个 PR / ${exec} 次执行</small></article>`;}
-function crossRows(){return Metrics.repositoryRows(repositoryIndex,repositorySnapshots,$('state').value).sort((a,b)=>$('repositorySort').value==='prs'?b.prs.length-a.prs.length:$('repositorySort').value==='name'?a.name.localeCompare(b.name):(b.metrics.e2e.p90??-1)-(a.metrics.e2e.p90??-1));}
+function crossRows(state=$('state').value,sort=$('repositorySort').value){return Metrics.repositoryRows(repositoryIndex,repositorySnapshots,state).sort((a,b)=>sort==='prs'?b.prs.length-a.prs.length:sort==='name'?a.name.localeCompare(b.name):(b.metrics.e2e.p90??-1)-(a.metrics.e2e.p90??-1));}
 function maxE2E(prs){const p=Metrics.sortPRs(prs,'e2e')[0],m=p&&Metrics.prMetrics(p);return {p,m};}
 function renderAttention(prs,rows){const failures=prs.reduce((n,p)=>n+p.batches.filter(b=>b.status==='failure').length,0),quality=prs.filter(p=>Metrics.prMetrics(p).e2e_ms==null||(p.issues||[]).length||p.batches.some(b=>b.status==='incomplete'||(b.issues||[]).length)).length,slow=maxE2E(prs),partial=rows.filter(r=>r.status==='partial').length;$('attention').innerHTML=`<div class="attention-head"><div><div class="eyebrow">Action center</div><h2>当前效率概览</h2><p>按可核对的实际耗时、执行次数和批次结果展示。</p></div><span class="snapshot-health">${partial?`注意：${partial} 个仓库部分采集，指标可能低估`:`采集于 ${date(Date.parse(repositoryIndex.generated_at))}`}</span></div><div class="attention-cards"><div class="attention-card"><strong>${prs.length}</strong><span>纳入统计的 PR</span><small>当前筛选范围</small></div><div class="attention-card"><strong>${minute(slow.m?.e2e_ms)}</strong><span>最长代表 E2E</span><small>${slow.p?`${slow.p.number?`PR #${slow.p.number}`:''}`:'无有效样本'}</small></div><div class="attention-card"><strong>${failures}</strong><span>失败门禁批次</span><small>跨全部 PR 批次</small></div><div class="attention-card"><strong>${quality}</strong><span>数据质量问题</span><small>需单独核验</small></div></div>`;}
 function renderExceptions(prs,repositoryRows){const repoFor=p=>(repositoryRows.find(r=>r.prs.includes(p))||{}).name||'未知仓库',rows=Metrics.sortPRs(prs,'e2e').filter(p=>Metrics.prMetrics(p).e2e_ms!=null).slice(0,8);$('exceptionRows').innerHTML=rows.length?rows.map(p=>{const m=Metrics.prMetrics(p),failed=p.batches.filter(b=>b.status==='failure').length,repo=repoFor(p);return `<button class="exception-row" data-repo="${esc(repo)}" data-exception="${p.number}"><span class="exception-repo">${esc(repo)}<small>#${p.number} · ${date(p.created_ms,true)}</small></span><span class="exception-title">${esc(p.title)}<small>${pill(p.state,stateName)}${failed?` · 失败批次 ${failed}`:''}</small></span><span class="exception-e2e">${minute(m.e2e_ms)}<small>E2E · Trigger #${m.representative_batch_number??'—'}</small></span><span class="exception-why">${p.submission_count} 次提交 · ${p.batches.length} 批门禁；点击查看全部批次与任务耗时。</span><svg class="icon icon-sm" aria-hidden="true"><use href="#i-chevron-right"/></svg></button>`}).join(''):'<div class="empty">当前没有可比较的 E2E 样本。</div>';$('exceptionRows').querySelectorAll('[data-exception]').forEach(el=>el.onclick=()=>{currentRepository=el.dataset.repo;navigate('#ubs/repo/'+encodeURIComponent(currentRepository));setTimeout(()=>openDetail(Number(el.dataset.exception)),0);});}
 function renderFailedWaits(prs,repositoryRows){const rows=prs.map(p=>({p,b:Metrics.failedWait(p),repo:repositoryRows.find(r=>r.prs.includes(p)).name})).filter(x=>x.b).sort((a,b)=>b.b.e2e_ms-a.b.e2e_ms||(b.p.created_ms||0)-(a.p.created_ms||0));$('failedWaitRows').innerHTML=rows.slice(0,8).map(({p,b,repo})=>`<button class="exception-row" data-repo="${esc(repo)}" data-pr="${p.number}" data-batch="${esc(b.url)}"><span class="exception-repo">${esc(repo)}<small>#${p.number} · ${stateName[p.state]}</small></span><span class="exception-title">${esc(p.title)}<small>该批失败${b.cancelled?' · 中止/未执行':''}${p.batches.some(x=>x.status==='success'&&x.request_ms>b.request_ms)?' · 后续批次有成功':''}</small></span><span class="exception-e2e">${minute(b.e2e_ms)} 分钟<small>等待后失败 · #${b.number}</small></span><span class="exception-why">${triggerHTML(p)}</span><span>查看 →</span></button>`).join('')||'<div class="empty">当前筛选没有可确认等待时长的失败批次；耗时未知的记录仍可在 PR 详情和数据质量中查看。</div>';$('failedWaitRows').querySelectorAll('[data-pr]').forEach(el=>el.onclick=()=>{navigate('#ubs/repo/'+encodeURIComponent(el.dataset.repo));openDetail(Number(el.dataset.pr),el.dataset.batch);});}
 function renderRepositories(){if(!repositoryIndex)return;const actions=repositoryIndex.actions_snapshot;if($('repositoryMetricTitle'))$('repositoryMetricTitle').textContent=actions?'首次门禁反馈':'代表 E2E';const option=$('repositorySort').querySelector('option[value="p90"]');if(option)option.textContent=actions?'首次反馈 P90 降序':'E2E P90 降序';const rows=crossRows(),prs=rows.flatMap(r=>r.prs),sp=Metrics.statsWithP50(prs.map(p=>Metrics.prMetrics(p).e2e_ms)),exec=prs.reduce((n,p)=>n+(p.batches||[]).length,0);$('repositoryKpis').innerHTML=kpiHTML(prs);$('repositoryCoverage').innerHTML=`<span>已观测 <b>${prs.length}</b> 个 PR / <b>${exec}</b> 次执行</span><span>有效 ${actions?'反馈':'E2E'} <b>${sp.n}/${prs.length}</b></span><span>纳入 <b>${rows.filter(r=>r.included).length}/${rows.length}</b> 仓</span>${actions?'<span>缺少明确反馈 <b>'+(prs.length-sp.n)+'</b> 个 PR</span>':''}`;$('repositoryRows').innerHTML=rows.map(r=>{const z=Metrics.statsWithP50(r.prs.map(p=>Metrics.prMetrics(p).e2e_ms)),bs=r.prs.flatMap(p=>p.batches||[]),c=counts(bs),cc=bs.filter(b=>b.cancelled).length;return `<tr><td><a href="#ubs/repo/${encodeURIComponent(r.name)}">${esc(r.name)} →</a><small>${esc(r.repository)}</small></td><td>${r.included?`<strong>${r.prs.length}</strong><small>${bs.length} 次执行</small>`:'<strong>—</strong><small>未纳入汇总</small>'}</td><td>${r.included?`<div class="metric-value">${minute(z.p90)}<span>/ ${minute(z.p50)}</span></div><small>P90 / P50 · n=${z.n}${z.n===1?' · 样本不足':''}</small>`:'<div class="metric-value">—</div><small>无有效样本</small>'}</td><td>${r.included?`<strong>${c.success} / ${c.failure} / ${c.running} / ${cc}</strong><small>成功 / 失败 / 执行中 / 取消</small>`:'<strong>—</strong><small>成功 / 失败 / 执行中 / 取消</small>'}</td><td><span>${repositoryState(r,repositorySnapshots[r.name])}</span></td></tr>`}).join('');$('footerMeta').textContent=`${rows.length} REPOSITORIES · ${prs.length} PR · 采集于 ${date(Date.parse(repositoryIndex.generated_at))}`;}
-function exportRepositories(){const heads=['仓库','采集状态','纳入跨仓汇总','采集时间','PR数','开启','合入','关闭','有效代表PR数','覆盖率','E2E平均ms','E2EP90ms','E2E有效PR数'];for(const k of ['x86','ARM','DT'])heads.push(k+'总耗时平均ms',k+'总耗时P90ms',k+'有效PR数');const rows=crossRows().map(r=>{const a=[r.repository,repositoryState(r,repositorySnapshots[r.name]),r.included,repositorySnapshots[r.name]?.meta.collected_at,r.included?r.prs.length:null,...['open','merged','closed'].map(k=>r.included?r.counts[k]:null),r.metrics.e2e.n,r.included&&r.prs.length?r.metrics.e2e.n/r.prs.length:null,r.metrics.e2e.mean,r.metrics.e2e.p90,r.metrics.e2e.n];for(const k of ['x86','arm','dt'])a.push(r.metrics[k].total.mean,r.metrics[k].total.p90,r.metrics[k].total.n);return a});download([heads,...rows],'repositories-summary.csv',versionedMeta('S 分析汇总','九仓跨仓汇总',rows.length,'仓'));}
+async function exportRepositories(){
+ const state=$('state').value, sort=$('repositorySort').value;
+ if(ubsOverviewOnly){
+  const request=requestUBSDetails, button=$('exportRepositories'), notice=ensureNotice();
+  notice.textContent='正在读取仓库明细以导出 CSV…';
+  button.disabled=true;
+  const ready=await request?.();
+  button.disabled=false;
+  if(!ready||view!=='ubs'||requestUBSDetails!==request){
+   if(notice.isConnected)notice.textContent='完整仓库快照不可用，请重新加载后导出。';
+   return;
+  }
+ }
+ const heads=['仓库','采集状态','纳入跨仓汇总','采集时间','PR数','开启','合入','关闭','有效代表PR数','覆盖率','E2E平均ms','E2EP90ms','E2E有效PR数'];for(const k of ['x86','ARM','DT'])heads.push(k+'总耗时平均ms',k+'总耗时P90ms',k+'有效PR数');const rows=crossRows(state,sort).map(r=>{const a=[r.repository,repositoryState(r,repositorySnapshots[r.name]),r.included,repositorySnapshots[r.name]?.meta.collected_at,r.included?r.prs.length:null,...['open','merged','closed'].map(k=>r.included?r.counts[k]:null),r.metrics.e2e.n,r.included&&r.prs.length?r.metrics.e2e.n/r.prs.length:null,r.metrics.e2e.mean,r.metrics.e2e.p90,r.metrics.e2e.n];for(const k of ['x86','arm','dt'])a.push(r.metrics[k].total.mean,r.metrics[k].total.p90,r.metrics[k].total.n);return a});download([heads,...rows],'repositories-summary.csv',versionedMeta('S 分析汇总','九仓跨仓汇总',rows.length,'仓'));}
 function batchHTML(b,mode,expanded=!!mode){const open=expanded,cls=mode==='representative'?'representative':'',label=mode==='representative'?'用于 PR 效率汇总':mode==='entry'?'选中批次':mode==='no-representative'?'无代表 · 最近批次':b.eligible?'有效批次':'未纳入 E2E 统计';const all=[{...b.trigger,kind:'trigger'},...b.children],base=Math.min(...all.map(j=>j.scheduled_ms??j.start_ms).filter(Number.isFinite)),end=Math.max(...all.map(j=>j.end_ms??j.start_ms).filter(Number.isFinite)),span=Math.max(1,end-base);return `<details name="batch-select" data-batch-url="${esc(b.url)}" data-expand-reason="${esc(mode||'')}" class="batch ${cls}" ${open?'open':''}><summary><svg class="icon icon-sm chev" aria-hidden="true"><use href="#i-chevron-right"/></svg>${pill(b.status)}<strong>${b.run_id?'Actions':'Trigger'} #${esc(b.number)}</strong><small>${b.cancelled?'已取消 · ':''}${label}</small><span class="batch-duration">${b.run_id?'运行':'E2E'} ${minute(b.e2e_ms)} min</span></summary><div class="batch-content"><div class="batch-context">${b.run_id?'开始':'请求'}：${date(b.run_id?b.start_ms:b.request_ms)} → 结束：${date(b.end_ms)}<br>${b.run_id?link(b.url,'查看 Actions 运行'):'Jenkins 入队至全批结束：<b>'+minute(b.jenkins_ms)+' min</b> · '+link(b.url,'查看 trigger')}<br>${esc(b.association||'关联信息缺失')}${b.webhook_ms?' · webhook '+date(b.webhook_ms):''}</div><div class="timeline-head"><span>任务 / 构建</span><span>同批时间线（包含排队）</span><span style="text-align:right">排队 min</span><span style="text-align:right">执行 min</span><span style="text-align:right">总计 min</span><span>结果</span></div>${all.map(j=>{const start=j.start_ms??base,known=!b.run_id||Number.isFinite(j.start_ms),queue=known?(j.queue_ms??0):0,dur=known?(j.duration_ms??0):0,offset=(start-queue-base)/span*100;return `<div class="timeline-row"><span>${link(j.url,esc(j.kind==='trigger'?'Trigger':(j.name||taskName[j.kind]))+' #'+esc(j.number||b.number))}</span><div class="timeline-rail" title="排队 ${exact(j.queue_ms)} / 执行 ${exact(j.duration_ms)}"><span class="timeline-queue" style="left:${Math.max(0,offset)}%;width:${queue/span*100}%"></span><span class="timeline-exec ${j.result&&j.result!=='SUCCESS'?'failure':''}" style="left:${Math.max(0,(start-base)/span*100)}%;width:${dur/span*100}%"></span></div><span class="time-number" title="${exact(j.queue_ms)}">${minute(j.queue_ms)}</span><span class="time-number" title="${exact(j.duration_ms)}">${minute(j.duration_ms)}</span><span class="time-number" title="${exact(j.total_ms)}">${minute(j.total_ms)}</span><span>${pill(j.building?'running':j.result==='SUCCESS'?'success':j.result?'failure':'incomplete')}${j.result&&j.result!=='SUCCESS'?`<small> ${esc(j.result)}</small>`:''}</span></div>`}).join('')}<div class="timeline-legend"><i></i>排队 <i></i>执行 · 精确耗时见悬浮提示</div>${b.issues?.length?`<div class="batch-issues">${b.issues.map(esc).join('<br>')}</div>`:''}</div></details>`;}
 function openDetail(n,entryId,skipSync){$('exportBatchTasks').hidden=false;$('exportBatches').hidden=false;detailPR=snapshot.prs.find(p=>p.number===n);if(!detailPR)return;detailRepo=currentRepository;detailSnapshot=snapshot;const p=detailPR,s=Metrics.prMetrics(p),detailGroups=Metrics.detailGroups(p),choice=Detail.defaultExpandedBatch(p.batches,{entryId,representativeUrl:s.representative_batch_url,representativeNumber:s.representative_batch_number}),mode=b=>b.url===s.representative_batch_url?'representative':(choice.batch&&b.url===choice.batch.url?(choice.reason==='no-representative'?'no-representative':'entry'):''),repNote=choice.reason==='no-representative'?`<div class="batch-issues" data-role="no-representative">该 PR 无代表批次：展示最近采集批次 Trigger #${choice.batch?choice.batch.number:'—'}，不伪造代表值。</div>`:(choice.reason==='invalid-entry'?`<div class="batch-issues" data-role="invalid-entry">指定的批次已失效或不在当前采集范围内，未自动替换为其他批次。</div>`:''),evidence=Detail.evidenceLine({snapshot_version:repositoryIndex?.schema_version,collected_at:snapshot.meta.collected_at?date(Date.parse(snapshot.meta.collected_at)):null,boundary:'已采集记录，非平台完整历史'});detailChoice=choice;$('detailBody').innerHTML=`<div class="detail-title"><h2>${link(p.url,'#'+p.number)} ${esc(p.title)}</h2>${pill(p.state,stateName)}</div><div class="detail-meta">${esc(p.author)} · 创建 ${date(p.created_ms)} · 最近代码提交 ${submissionText(p)}<br>合入 ${date(p.merged_ms)} · 关闭 ${date(p.closed_ms)} · ${triggerHTML(p)} · head ${esc(p.head_sha||'未知')}</div><div class="detail-evidence" data-role="evidence">${esc(evidence)}</div>${repNote}${detailGroups.map(({event:e,batches:bs,reason})=>`<section class="event-group"><div class="event-heading">${e.kind==='unmatched'?`<strong>关联未知/失配</strong><span>${bs.length} 批</span><small class="sample">${esc(reason)}${p.feedback?'；保留运行证据':'；批次身份与 Jenkins 链接保留，不伪造事件'}</small>`:`<strong>${esc(kindName[e.kind]||e.kind)}</strong><span>${date(e.time_ms)}</span><code>${esc(e.sha||(e.shas?.length?e.shas.join(' · '):'SHA 未确认'))}</code><span>${bs.length} 批</span>`}</div>${bs.map(b=>batchHTML(b,mode(b),choice.batch===b)).join('')||`<div class="batch-context">此事件未关联到 trigger，详见数据质量提示</div>`}</section>`).join('')}${p.issues?.length?`<div class="batch-issues">${p.issues.map(esc).join('<br>')}</div>`:''}`;if(!$('detail').open)$('detail').showModal();$('detailBody').querySelectorAll('details.batch').forEach(d=>d.addEventListener('toggle',()=>{if(d.open){const p=detailPR;if(p){const b=p.batches.find(x=>x.url===d.dataset.batchUrl);if(b)selectDetailBatch(b);}}}));if(!skipSync)syncRecordsUrl('push');}
 function ensureNotice(){const parent=$('detail').open?$('detailBody'):document.querySelector('main');let notice=parent.querySelector('.export-notice');if(!notice){notice=document.createElement('div');notice.className='export-notice';notice.setAttribute('role','status');parent.prepend(notice)}return notice;}
@@ -378,9 +399,9 @@ function exportConcerns(){if(!snapshot)return;const concerns=qualityRows().map(r
 const READ_TIMEOUT_MS=30000;
 const activeReads=new Set();
 function readWithTimeout(p,label,onTimeout){let timer;const timeout=new Promise((_,rej)=>{timer=setTimeout(()=>{rej(Error(label+'读取超时（'+READ_TIMEOUT_MS/1000+' 秒未完成），请检查网络后重新加载'));if(onTimeout)onTimeout();},READ_TIMEOUT_MS)});return Promise.race([p,timeout]).finally(()=>clearTimeout(timer));}
-async function readJSON(url,label){
+async function readJSON(url,label,cache='no-cache'){
  const controller=new AbortController();activeReads.add(controller);
- const reading=(async()=>{const response=await fetch(url,{cache:'no-store',signal:controller.signal});if(!response.ok)throw Error(label+' HTTP '+response.status);return response.json();})();
+ const reading=(async()=>{const response=await fetch(url,{cache,signal:controller.signal});if(!response.ok)throw Error(label+' HTTP '+response.status);return response.json();})();
  try{return await readWithTimeout(reading,label,()=>controller.abort());}finally{activeReads.delete(controller);}
 }
 let refreshPending=false,ubsIndexError=null;
@@ -388,36 +409,76 @@ function renderRefreshedRoute(){
   if($('detail').open)refreshPending=true;
   else navigate(location.hash);
 }
+function adoptUBS({index,snapshots},{overview=false,refresh=true}={}){
+ repositoryIndex=index;
+ repositorySnapshots=snapshots;
+ ubsOverviewOnly=overview;
+ if(!overview&&view==='ubs')snapshot=snapshots[currentRepository]||null;
+ ubsStatus='ok';
+ $('repositorySelect').innerHTML=index.repositories.map(r=>`<option value="${esc(r.name)}">${esc(r.name)}</option>`).join('');
+ $('loading').hidden=true;
+ updateFreshness();
+ if(refresh&&view!=='triton')renderRefreshedRoute();
+}
+function failUBS(error){
+ ubsStatus='failed';
+ ubsIndexError=error.message;
+ if(!repositoryIndex)for(const id of ['kpis','repositoryKpis','prRows','repositoryRows'])$(id).innerHTML='';
+ if(view!=='triton')renderRefreshedRoute();
+}
+async function readUBSActions(index,overview,cache){
+ const data=await readJSON('data/ubs-actions.json','UBS Actions 快照',cache);
+ if(!window.UBSActions.validSnapshot(data,index.repositories))throw Error('Actions 快照格式或仓库范围无效');
+ if(overview&&!window.UBSActions.sameSnapshot(overview,data))throw Error('总览与仓库明细的快照版本不一致');
+ return window.UBSActions.project(data);
+}
 async function load(manual=false){
  const gen=reloadGate.begin();
+ const cache=manual?'reload':'no-cache';
+ requestUBSDetails=null;
  if(manual){
   $('reload').disabled=true;
   $('refreshStatus').textContent='正在刷新快照…';
  }
  ubsStatus='loading';tritonStatus='loading';tritonError=null;ubsIndexError=null;
  for(const controller of activeReads)controller.abort();activeReads.clear();
- const tritonTask=(async()=>{try{const d=await readJSON('data/triton.json','Triton 数据');if(!d||typeof d!=='object'||!Array.isArray(d.batches))throw Error('Triton 数据格式无效');const ws=Date.parse(d.window_start),we=Date.parse(d.window_end);if(!Number.isFinite(ws)||!Number.isFinite(we)||we<ws)throw Error('Triton 数据时间窗无效（window_end 早于 window_start 或不可解析）');if(reloadGate.isCurrent(gen)){window.tritonPayload=window.normalizeE2ePayload(d);tritonStatus='ok'}}catch(err){if(reloadGate.isCurrent(gen)){tritonStatus='failed';tritonError=err.message}}})();
+ const tritonTask=(async()=>{try{const d=await readJSON('data/triton.json','Triton 数据',cache);if(!d||typeof d!=='object'||!Array.isArray(d.batches))throw Error('Triton 数据格式无效');const ws=Date.parse(d.window_start),we=Date.parse(d.window_end);if(!Number.isFinite(ws)||!Number.isFinite(we)||we<ws)throw Error('Triton 数据时间窗无效（window_end 早于 window_start 或不可解析）');if(reloadGate.isCurrent(gen)){window.tritonPayload=window.normalizeE2ePayload(d);tritonStatus='ok'}}catch(err){if(reloadGate.isCurrent(gen)){tritonStatus='failed';tritonError=err.message}}})();
  tritonTask.then(()=>{if(!reloadGate.isCurrent(gen))return;updateFreshness();if(view==='triton')renderRefreshedRoute();});
- const shellTask=(async()=>{let cat=null,rel=null;try{cat=await readJSON('data/catalog.json','项目目录');}catch(err){}try{rel=await readJSON('data/release.json','发布状态');}catch(err){}if(!reloadGate.isCurrent(gen))return;catalog=cat;release=rel;})();
+ const shellTask=(async()=>{let cat=null,rel=null;try{cat=await readJSON('data/catalog.json','项目目录',cache);}catch(err){}try{rel=await readJSON('data/release.json','发布状态',cache);}catch(err){}if(!reloadGate.isCurrent(gen))return;catalog=cat;release=rel;})();
  try{
- $('loading').hidden=true;const skel=n=>Array.from({length:n},()=>`<div class="skel skel-card"></div>`).join(''),skelRows=(n,c)=>Array.from({length:n},()=>`<tr><td colspan="${c}"><div class="skel skel-row"></div></td></tr>`).join('');if(!repositoryIndex){$('kpis').innerHTML=skel(5);$('repositoryKpis').innerHTML=skel(5);$('prRows').innerHTML=skelRows(5,9);$('repositoryRows').innerHTML=skelRows(5,8);}let index=await readJSON('data/repositories.json','仓库索引');
+ $('loading').hidden=true;const skel=n=>Array.from({length:n},()=>`<div class="skel skel-card"></div>`).join(''),skelRows=(n,c)=>Array.from({length:n},()=>`<tr><td colspan="${c}"><div class="skel skel-row"></div></td></tr>`).join('');if(!repositoryIndex){$('kpis').innerHTML=skel(5);$('repositoryKpis').innerHTML=skel(5);$('prRows').innerHTML=skelRows(5,9);$('repositoryRows').innerHTML=skelRows(5,8);}let index=await readJSON('data/repositories.json','仓库索引',cache);
+   if(!reloadGate.isCurrent(gen))return;
    if(!Array.isArray(index.repositories))throw Error('仓库索引格式无效');
    let snapshots={};
    if(index.actions_snapshot===true){
-    const data=await readJSON('data/ubs-actions.json','UBS Actions 快照');
-    if(!window.UBSActions.validSnapshot(data,index.repositories))throw Error('Actions 快照格式或仓库范围无效');
-    ({index,snapshots}=window.UBSActions.project(data));
+    const overview=window.UBSActions.overviewOf?.(index);
+    if(overview&&!manual){
+     let details;
+     const request=()=>details??=readUBSActions(index,overview,cache).then(result=>{
+      if(!reloadGate.isCurrent(gen))return false;
+      adoptUBS(result,{refresh:view==='ubs-repo'});
+      return true;
+     }).catch(error=>{
+      if(reloadGate.isCurrent(gen))failUBS(error);
+      return false;
+     });
+     requestUBSDetails=request;
+     adoptUBS(window.UBSActions.project(overview),{overview:true});
+     if(view==='ubs-repo')await request();
+     else tritonTask.then(()=>{
+      // Let both communities paint their first data before warming repository detail.
+      requestAnimationFrame(()=>requestAnimationFrame(()=>{if(reloadGate.isCurrent(gen))request();}));
+     });
+     return;
+    }
+    ({index,snapshots}=await readUBSActions(index,overview,cache));
    }else{
-    await Promise.all(index.repositories.map(async entry=>{if(!entry.snapshot)return;try{const data=await readJSON('data/'+entry.snapshot,'仓库快照');if(!data.meta||!Array.isArray(data.prs)||data.meta.repository!==entry.repository)throw Error('仓库快照格式或归属不匹配');snapshots[entry.name]=data}catch(error){entry.status='failed';entry.error='快照读取失败：'+error.message;const prior=repositorySnapshots[entry.name];if(prior?.meta?.repository===entry.repository&&Array.isArray(prior.prs))snapshots[entry.name]=prior;}}));
+    await Promise.all(index.repositories.map(async entry=>{if(!entry.snapshot)return;try{const data=await readJSON('data/'+entry.snapshot,'仓库快照',cache);if(!data.meta||!Array.isArray(data.prs)||data.meta.repository!==entry.repository)throw Error('仓库快照格式或归属不匹配');snapshots[entry.name]=data}catch(error){entry.status='failed';entry.error='快照读取失败：'+error.message;const prior=repositorySnapshots[entry.name];if(prior?.meta?.repository===entry.repository&&Array.isArray(prior.prs))snapshots[entry.name]=prior;}}));
    }
    if(!reloadGate.isCurrent(gen))return;
-   repositoryIndex=index;repositorySnapshots=snapshots;ubsStatus='ok';$('repositorySelect').innerHTML=index.repositories.map(r=>`<option value="${esc(r.name)}">${esc(r.name)}</option>`).join('');$('loading').hidden=true;updateFreshness();if(view!=='triton')renderRefreshedRoute();
+   adoptUBS({index,snapshots});
  }catch(e){
-  if(!reloadGate.isCurrent(gen))return;
-  ubsStatus='failed';
-  ubsIndexError=e.message;
-  if(!repositoryIndex)for(const id of ['kpis','repositoryKpis','prRows','repositoryRows'])$(id).innerHTML='';
-  if(view!=='triton')renderRefreshedRoute();
+  if(reloadGate.isCurrent(gen))failUBS(e);
  }finally{
   if(manual)await Promise.all([tritonTask,shellTask]);
   if(manual&&reloadGate.isCurrent(gen)){

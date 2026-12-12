@@ -328,7 +328,7 @@ APP_CONTRACTS = [
      "view=ubs?(repo?'ubs-repo':'ubs'):domain;"),
     ('apply_route_current_repo', 'if(repo)currentRepository=r.repo;'),
     ('apply_route_snapshot_isolated',
-     "snapshot=repositorySnapshots[currentRepository]||null;"),
+     "snapshot=ubsOverviewOnly?null:repositorySnapshots[currentRepository]||null;"),
     ('view_containers',
      "for(const id of ['ubs-view','ubs-repo-view','triton-view'])"
      "$(id).hidden=id!==(ubs?(repo?'ubs-repo-view':"
@@ -345,9 +345,9 @@ APP_CONTRACTS = [
     ('unknown_repo_loading',
      "'该仓库尚无可用快照。可查看其他仓库，或稍后重新加载。'"),
     ('unknown_repo_hide_main',
-     "for(const id of ['repoMain'])$(id).hidden=true"),
+     "$('repoMain').hidden=true;"),
     ('unknown_repo_footer',
-     "currentRepository+(entry?.status==='failed'?' · 快照读取失败'"
+     "currentRepository+(ubsIndexError||entry?.status==='failed'?' · 快照读取失败'"
      ":' · 未获取数据')"),
     ('hashchange_boot',
      "window.addEventListener('hashchange',()=>navigate(location.hash));"

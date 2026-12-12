@@ -356,7 +356,8 @@ class CollectionTests(unittest.TestCase):
         ) as read:
             result = collect(project, context, work, now=lambda: "2026-12-03T00:01:00Z")
             self.assertEqual(result["collection_status"], "success")
-            self.assertEqual(read.call_args.kwargs["workers"], 4)
+            self.assertEqual(read.call_args.kwargs["workers"], 8)
+            self.assertEqual(read.call_args.args[0].gitcode_session.interval, 0.1)
             self.assertEqual(result["collected_at"], "2026-12-03T00:01:00Z")
             read.side_effect = ValueError("Actions list/detail mismatch")
             result = collect(project, context, work)
@@ -573,7 +574,7 @@ class GroupedPRObservationTests(unittest.TestCase):
             for number in range(1, 5)
         ]
 
-    def collect(self, refreshed, *, first=None, details=None, logs=None):
+    def collect(self, refreshed, *, first=None, details=None, logs=None, workers=1, read_run=None):
         import json
         from io import BytesIO
         from pathlib import Path
@@ -608,6 +609,8 @@ class GroupedPRObservationTests(unittest.TestCase):
                 payload = {"total_count": len(runs), "workflow_runs": self.runs}
             elif url.path.startswith(self.actions + "/"):
                 payload = runs[url.path.rsplit("/", 1)[1]]
+                if read_run:
+                    payload = read_run(payload)
             elif url.path.endswith("/operate_logs"):
                 payload = logs or []
             else:
@@ -618,7 +621,84 @@ class GroupedPRObservationTests(unittest.TestCase):
 
         with TemporaryDirectory() as directory, patch("collect.urllib.request.urlopen", source), patch("collect.time.sleep"):
             return collect_repository(Client(Path(directory), refresh=True), self.repository, self.config,
-                                      self.start, self.cutoff)
+                                      self.start, self.cutoff, workers=workers)
+
+    def test_many_runs_for_one_pr_share_workers_and_preserve_detail_order(self):
+        from collections import Counter
+        from threading import Barrier, Event
+        from unittest.mock import patch
+        from source_workers import ordered_reads
+
+        # Interleave another PR in the source and retain the PR with no runs.
+        rows = [dict(self.runs[0], workflow_run_id=f"item-{n}") for n in range(12)]
+        rows[0].update(event="Note", attempt=2, head_sha="b" * 40, stages=[{"jobs": [
+            {"id": "comment", "identifier": "associate_pr_comment", "status": "COMPLETED",
+             "start_time": 1796083211000, "end_time": 1796083212000},
+        ]}])
+        self.runs = [rows[0], self.runs[1], *rows[1:]]
+        logs = [dict(action="commit", created_at="2026-12-01T00:00:05Z", content=(
+            f"update merge request[project id: 4, iid: 1, commit_id: {'c' * 40}] virtual merging success"
+        ))]
+        expected = self.collect(self.first, logs=logs)
+        requests = Counter(map(str, self.requests))
+        ready = Barrier(8, timeout=5)
+        refilled = Event()
+
+        def read_run(row):
+            if row in rows[:8]:
+                ready.wait()
+                if row == rows[0] and not refilled.wait(timeout=5):
+                    raise TimeoutError("ninth run did not start while the first was in flight")
+            if row == rows[8]:
+                refilled.set()
+            return row
+
+        with patch("monitor.adapters.gitcode_actions.ordered_reads", wraps=ordered_reads) as reads:
+            actual = self.collect(self.first, logs=logs, workers=16, read_run=read_run)
+        self.assertEqual([call.args[2] for call in reads.call_args_list], [8, 8])
+        self.assertEqual(Counter(map(str, self.requests)), requests)
+        self.assertEqual(actual, expected)
+        self.assertEqual([run["id"] for run in actual["prs"][0]["runs"]],
+                         [row["workflow_run_id"] for row in rows])
+        self.assertEqual(actual["prs"][0]["runs"][0]["sha"], "c" * 40)
+        self.assertEqual(actual["prs"][1]["runs"][0]["id"], "run-2")
+        self.assertEqual(actual["prs"][2]["runs"], [])
+
+    def test_invalid_pr_prevents_all_run_detail_requests(self):
+        refreshed = [*self.first[:3], dict(self.first[3], base={"ref": "master"}), self.first[4]]
+        details = {4: dict(self.first[3], base={"ref": "br_changed"})}
+        with self.assertRaisesRegex(ValueError, "PR #4 changed identity or base"):
+            self.collect(refreshed, details=details, workers=4)
+        self.assertFalse(any(path.startswith(self.actions + "/") for path, _ in self.requests))
+
+    def test_mismatched_run_detail_stops_dispatch_within_one_pr(self):
+        from concurrent.futures import as_completed
+        from threading import Barrier, Event
+        from unittest.mock import patch
+
+        self.runs = [dict(row, pull_request_id="1") for row in self.runs]
+        ready = Barrier(2, timeout=5)
+        failed = Event()
+
+        def read_run(row):
+            ready.wait()
+            if row["workflow_run_id"] == "run-1":
+                return dict(row, head_sha="c" * 40)
+            if not failed.wait(timeout=5):
+                raise TimeoutError("first run did not fail")
+            return row
+
+        def observe_failure(futures):
+            for future in as_completed(futures):
+                failed.set()
+                yield future
+
+        with patch("source_workers.as_completed", observe_failure), self.assertRaisesRegex(
+            ValueError, "Actions list/detail mismatch for run-1: head_sha",
+        ):
+            self.collect([], first=self.first[:1], workers=2, read_run=read_run)
+        self.assertCountEqual([path for path, _ in self.requests if path.startswith(self.actions + "/")],
+                              [self.actions + "/run-1", self.actions + "/run-2"])
 
     def test_grouped_matches_detail_snapshot_and_reduces_real_client_requests(self):
         incomplete_list = [dict(pr, base={"ref": "master"}) for pr in self.first]

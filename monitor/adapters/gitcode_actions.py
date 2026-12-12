@@ -8,6 +8,9 @@ from urllib.parse import urlencode
 from source_workers import ordered_reads
 
 
+MAX_READERS = 8
+
+
 def summarize(created_ms, runs, required_workflows):
     """Report the first decision and first pass, keeping PR revisions separate."""
     required = set(required_workflows)
@@ -280,7 +283,7 @@ def collect_repository(client, repository, config, start, cutoff, *, workers=1):
             if number in indexed and _complete_pr_projection(pr):
                 verified[number] = pr
 
-    def read_record(item):
+    def read_pr(item):
         number, pr = item
         detail_url = f"{pulls}/{number}"
         revisions = []
@@ -301,20 +304,36 @@ def collect_repository(client, repository, config, start, cutoff, *, workers=1):
                     cutoff_ms,
                 )
 
-        normalized = []
-        for entry in related:
-            run_id = entry["workflow_run_id"]
-            raw = client.get(f"{actions}/{run_id}", mutable=True)
-            for field in ("workflow_run_id", "pull_request_id", "head_sha", "file_path", "event"):
-                if raw.get(field) != entry.get(field):
-                    raise ValueError(f"Actions list/detail mismatch for {run_id}: {field}")
-            required_jobs = config.get("required_jobs", {}).get(raw["file_path"], ())
-            normalized.append(normalize_run(raw, pr, revisions, cutoff_ms, required_jobs=required_jobs))
+        return number, (pr, revisions)
 
+    # Finish identity and revision checks first. Schedule individual runs on the
+    # same rate-limited client so one large PR cannot serialize the remaining work.
+    workers = min(workers, MAX_READERS)
+    observations = dict(ordered_reads(read_pr, sorted(selected.items()), workers))
+
+    def read_run(item):
+        number, entry = item
+        run_id = entry["workflow_run_id"]
+        raw = client.get(f"{actions}/{run_id}", mutable=True)
+        for field in ("workflow_run_id", "pull_request_id", "head_sha", "file_path", "event"):
+            if raw.get(field) != entry.get(field):
+                raise ValueError(f"Actions list/detail mismatch for {run_id}: {field}")
+        pr, revisions = observations[number]
+        required_jobs = config.get("required_jobs", {}).get(raw["file_path"], ())
+        return number, normalize_run(raw, pr, revisions, cutoff_ms, required_jobs=required_jobs)
+
+    tasks = [(number, entry) for number in observations for entry in indexed.get(number, ())]
+    by_pr = defaultdict(list)
+    for number, run in ordered_reads(read_run, tasks, workers):
+        by_pr[number].append(run)
+
+    records = []
+    for number, (pr, _) in observations.items():
+        normalized = by_pr[number]
         # Historical workflow paths represent successive implementations of the same gate.
         created = ms(pr["created_at"])
         feedback = summarize(created, [dict(run, workflow="pr-gate") for run in normalized], ["pr-gate"])
-        return {
+        records.append({
             "number": number, "title": pr["title"], "state": pr["state"],
             "repository": repository, "base_branch": pr["base"]["ref"],
             "created_ms": created, "url": f"https://gitcode.com/{repository}/pull/{number}",
@@ -322,9 +341,7 @@ def collect_repository(client, repository, config, start, cutoff, *, workers=1):
             "head_sha": (pr.get("head") or {}).get("sha"),
             "merged_ms": ms(pr.get("merged_at")), "closed_ms": ms(pr.get("closed_at")),
             "feedback": feedback, "runs": normalized,
-        }
-
-    records = ordered_reads(read_record, sorted(selected.items()), workers)
+        })
 
     return {
         "meta": {
@@ -394,7 +411,7 @@ def collect(project, context, work_dir, *, runner=None, now=None):
                     Client(Path(raw), refresh=True, gitcode_token=environ.get("GITCODE_TOKEN"),
                            gitcode_session=session),
                     slug, dict(configs[slug], target_branches=repository["target_branches"]),
-                    window["start_at"], window["end_at"], workers=4,
+                    window["start_at"], window["end_at"], workers=MAX_READERS,
                 )
             snapshot["meta"]["collected_at"] = (now or _default_now)()
             return snapshot

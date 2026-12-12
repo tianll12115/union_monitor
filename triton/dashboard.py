@@ -883,7 +883,12 @@ def _collect(api, hours, as_of):
     # bounded boundary is published instead of an unaffordable completeness.
     from .discovery import full_history_runs
     fetch_start=None
-    runs=full_history_runs(api,start,end,rerun_lookback=RERUN_LOOKBACK,parallelism=REST_WORKERS)
+    from .history import restore
+    mode = os.environ.get("TRITON_HISTORY_MODE") if as_of is None and hours == 72 else None
+    baseline = restore(end) if mode in ("daily", "refresh") else None
+    runs=full_history_runs(api,start,end,rerun_lookback=RERUN_LOOKBACK,parallelism=REST_WORKERS,
+                           history=baseline if mode == "refresh" else None)
+    incremental = api.discovery_evidence.get("incremental")
     _write_json(EVIDENCE/"discovery-ledger.json",api.discovery_evidence)
     unique={(r["id"], r.get("run_attempt") or 1):r for r in runs}
     runs=list(unique.values())
@@ -899,8 +904,12 @@ def _collect(api, hours, as_of):
     association_errors=[]
     # PR matching keeps its ordered, shared cache while independent jobs are fetched.
     with ThreadPoolExecutor(max_workers=REST_WORKERS) as pool:
-        job_lookups = [pool.submit(collect_attempt_jobs, api, row, int(row.get("run_attempt") or 1))
-                       for row in runs]
+        job_lookups = []
+        for row in runs:
+            retained = baseline.lookup(row) if incremental else None
+            lookup = (pool.submit(collect_attempt_jobs, api, row, int(row.get("run_attempt") or 1))
+                      if retained is None else None)
+            job_lookups.append((lookup, retained))
         for index, (r, job_lookup) in enumerate(zip(runs, job_lookups), 1):
             row=dict(r)
             try:
@@ -924,7 +933,8 @@ def _collect(api, hours, as_of):
                        display_title=r.get("display_title"),trigger_at=None,trigger_exact=False)
             attempt=int(r.get("run_attempt") or 1)
             try:
-                jobs=job_lookup.result()
+                future, retained = job_lookup
+                jobs = future.result() if future is not None else retained
                 row.update(jobs=jobs,jobs_complete=True)
                 _write_json(EVIDENCE/"jobs"/f"{r['id']}-{attempt}.json",jobs)
             except Exception as exc:
@@ -970,6 +980,14 @@ def _collect(api, hours, as_of):
     # --as-of) never refreshes: current status cannot describe a past cutoff.
     if as_of is None:
         refresh_inflight(api, enriched, iso(start), iso(end))
+    if incremental:
+        incremental["reused_attempts"] = len(baseline.reused)
+        _write_json(EVIDENCE/"incremental.json", {**incremental, "run_ids": sorted(baseline.reused)})
+        print("Triton incremental " + json.dumps(incremental), flush=True)
+    elif baseline:
+        audit = baseline.reconcile(api, enriched, REST_WORKERS)
+        _write_json(EVIDENCE/"reconciliation.json", audit)
+        print(f"Triton full reconciliation checked={audit['checked']} changed={len(audit['changed_jobs'])}", flush=True)
     observed=datetime.now(UTC).replace(microsecond=0)
     _write_json(EVIDENCE/"runs.json", {"collected_at":iso(observed),"window_start":iso(start),
                 "fetch_window_start":fetch_start,"fetch_window_end":iso(fetch_end),"window_end":iso(end),"runs":runs})
@@ -981,6 +999,13 @@ def _collect(api, hours, as_of):
                           "boundary_note":"按仓库全部事件枚举创建时间在 "+iso(start-RERUN_LOOKBACK)+" 至发现截止之间的 run，并逐个枚举历史 attempt；早于该回溯边界创建、但在窗口内重跑的 run 可能未枚举，本快照不宣称全量；已删除或超出源保留期的记录不可恢复；创建发现截至 "+iso(fetch_end)+"；统计窗口按 attempt 起点选择、窗末等于该发现截止，采集完成时间另列，采集期间完成的批次可能晚于窗末；状态为逐页观测，非原子时间快照"}
     payload["discovery"].update({key:api.discovery_evidence[key]
                                  for key in ("enumerated_runs","candidate_runs","excluded_runs")})
+    if incremental:
+        payload["discovery"]["incremental"] = incremental
+        payload["discovery"]["boundary_note"] = (
+            f"增量采集，实时枚举自 {incremental['live_start']} 创建的运行，较早的已结束排除记录沿用 "
+            f"{incremental['baseline_end']} 的全量基线。复用 {len(baseline.reused)} 份未变任务，"
+            "无元数据变化的更正于下次成功全量对账复核。窗口按尝试起点选择，逐页观察，"
+            "创建发现截至 " + iso(end) + "。超出回溯期或来源已删除的数据可能缺失。")
     metadata = json.loads((EVIDENCE/"runs.json").read_text(encoding="utf-8"))
     metadata['discovery'] = payload['discovery']
     _write_json(EVIDENCE/"runs.json", metadata)

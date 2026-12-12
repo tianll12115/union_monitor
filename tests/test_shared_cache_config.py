@@ -17,9 +17,6 @@ SHARED_PATHS = [
     'data/snapshot.json',
 ]
 COLLECTION_PATHS = ['data/raw', 'data/efficiency.sqlite', 'evidence/triton']
-REST_PATH = '.tmp/triton-rest-v1'
-REST_PREFIX = 'triton-rest-v1-${{ runner.os }}-'
-REST_KEY = REST_PREFIX + '${{ github.run_id }}'
 SHARED_KEY = 'ubs-snapshots-v1-${{ runner.os }}-${{ github.run_id }}'
 SHARED_RESTORE_KEYS = 'ubs-snapshots-v1-${{ runner.os }}-'
 COLLECTION_KEY = 'ubs-collection-v1-${{ runner.os }}-${{ github.run_id }}'
@@ -32,14 +29,13 @@ def cache_steps(text):
     for chunk in re.split(r'(?m)^      - name: ', text)[1:]:
         uses = re.search(r'(?m)^        uses: (.+?)\s*$', chunk)
         key = re.search(r'(?m)^          key: (.+?)\s*$', chunk)
-        restore = re.search(r'(?m)^          restore-keys: \|\n((?:            .+\n)+)', chunk)
+        restore = re.search(r'(?m)^          restore-keys: \|\n            (.+?)\s*$', chunk)
         paths = re.search(r'(?m)^          path: \|\n((?:            .+\n)+)', chunk)
         steps.append({
             'uses': uses.group(1) if uses else None,
             'key': key.group(1) if key else None,
-            'restore_keys': restore.group(1).strip() if restore else None,
+            'restore_keys': restore.group(1) if restore else None,
             'paths': [line.strip() for line in paths.group(1).splitlines()] if paths else [],
-            'body': chunk,
         })
     return steps
 
@@ -50,60 +46,48 @@ class SharedSnapshotCacheConfigTests(unittest.TestCase):
         cls.pages_steps = cache_steps(PAGES)
         cls.refresh_steps = cache_steps(REFRESH)
 
-    def assert_cache_families(self, steps, families):
-        for operation in ('restore', 'save'):
-            actions = [s for s in steps if s['uses'] == f'actions/cache/{operation}@v4']
-            self.assertCountEqual([s['key'] for s in actions], list(families))
-            for action in actions:
-                paths, prefix = families[action['key']]
-                self.assertEqual(action['paths'], paths)
-                self.assertEqual(action['restore_keys'], prefix if operation == 'restore' else None)
+    def test_production_never_transfers_experimental_response_cache(self):
+        # A restore hit alone did not produce any confirmed conditional GETs.
+        for workflow in (PAGES, REFRESH):
+            self.assertNotIn('triton-rest-', workflow)
+            self.assertNotIn('TRITON_REST_CACHE', workflow)
+            self.assertIn('python -X utf8 -m triton.dashboard --hours 72', workflow)
 
-    def test_daily_restores_and_saves_all_three_cache_families(self):
-        self.assert_cache_families(self.pages_steps, {
-            SHARED_KEY: (SHARED_PATHS, SHARED_RESTORE_KEYS),
-            COLLECTION_KEY: (COLLECTION_PATHS, COLLECTION_RESTORE_KEYS),
-            REST_KEY: ([REST_PATH], REST_PREFIX),
-        })
+    def test_no_unverified_snapshot_saved_before_complete_regressions(self):
+        for text in (PAGES, REFRESH):
+            build = text.split('  build:', 1)[1].split('  deploy:', 1)[0]
+            self.assertNotIn('continue-on-error:', build)
+            first_save = build.index('actions/cache/save@v4')
+            for required in ('triton.dashboard --hours 72', 'python -m unittest discover -s tests',
+                             'node --test tests/*.test.cjs', 'validate_bundle.py --'):
+                self.assertLess(build.index(required), first_save)
+            self.assertLess(first_save, build.index('actions/upload-pages-artifact@v3'))
+
+    def test_daily_restores_and_saves_both_cache_families(self):
+        restores = [s for s in self.pages_steps if s['uses'] == 'actions/cache/restore@v4']
+        saves = [s for s in self.pages_steps if s['uses'] == 'actions/cache/save@v4']
+        self.assertEqual(len(restores), 2)
+        self.assertEqual(len(saves), 2)
+        shared = [s for s in restores + saves if s['key'] == SHARED_KEY]
+        collection = [s for s in restores + saves if s['key'] == COLLECTION_KEY]
+        self.assertEqual(len(shared), 2)
+        self.assertEqual(len(collection), 2)
+        for step in shared:
+            self.assertEqual(step['paths'], SHARED_PATHS)
+        for step in collection:
+            self.assertEqual(step['paths'], COLLECTION_PATHS)
+        self.assertEqual({s['restore_keys'] for s in restores},
+                         {SHARED_RESTORE_KEYS, COLLECTION_RESTORE_KEYS})
 
     def test_incremental_shares_the_exact_snapshot_cache_identity(self):
-        self.assert_cache_families(self.refresh_steps, {
-            SHARED_KEY: (SHARED_PATHS, SHARED_RESTORE_KEYS),
-            REST_KEY: ([REST_PATH], REST_PREFIX),
-        })
-
-    def test_only_triton_collector_and_its_cache_steps_use_the_dedicated_path(self):
-        for text in (PAGES, REFRESH):
-            self.assertEqual(text.count(REST_PATH), 3)
-            self.assertEqual(text.count('TRITON_REST_CACHE:'), 1)
-            self.assertIn('          GH_TOKEN: ${{ secrets.GH_TOKEN || github.token }}\n'
-                          f'          TRITON_REST_CACHE: {REST_PATH}\n'
-                          '        run: python -X utf8 -m triton.dashboard --hours 72', text)
-            self.assertNotIn(REST_PATH, text.split('\n  deploy:', 1)[1])
-
-    def test_rest_cache_is_restored_after_ubs_and_saved_only_after_successful_checks(self):
-        for text, prerequisite, bundle in (
-            (PAGES, 'monitor.publish_ubs_actions', 'validate_bundle.py --write-manifest'),
-            (REFRESH, 'validate_bundle.py --ensure-manifest', 'validate_bundle.py --ensure-manifest'),
-        ):
-            build = text.split('\n  build:', 1)[1].split('\n  deploy:', 1)[0]
-            steps = cache_steps(build)
-            caches = [i for i, step in enumerate(steps) if step['key'] == REST_KEY]
-            self.assertEqual(len(caches), 2)
-            restore, save = caches
-            self.assertEqual(steps[restore]['uses'], 'actions/cache/restore@v4')
-            self.assertEqual(steps[save]['uses'], 'actions/cache/save@v4')
-            self.assertIn('TRITON_REST_CACHE:', steps[restore + 1]['body'])
-            self.assertLess(build.index(prerequisite), build.index(steps[restore]['body']))
-            save_at = build.index(steps[save]['body'])
-            for required in ('triton.dashboard --hours 72', 'python -m unittest discover -s tests',
-                             'node --test tests/*.test.cjs', bundle):
-                self.assertLess(build.index(required), save_at)
-            self.assertLess(save_at, build.index('uses: actions/upload-pages-artifact@v3'))
-            # Explicit status overrides could publish a partial cache on failure.
-            self.assertNotIn('continue-on-error:', build)
-            for i in (restore, restore + 1, save):
-                self.assertNotIn('if:', steps[i]['body'])
+        restores = [s for s in self.refresh_steps if s['uses'] == 'actions/cache/restore@v4']
+        saves = [s for s in self.refresh_steps if s['uses'] == 'actions/cache/save@v4']
+        self.assertEqual(len(restores), 1)
+        self.assertEqual(len(saves), 1)
+        for step in restores + saves:
+            self.assertEqual(step['key'], SHARED_KEY)
+            self.assertEqual(step['paths'], SHARED_PATHS)
+        self.assertEqual(restores[0]['restore_keys'], SHARED_RESTORE_KEYS)
 
     def test_collection_cache_stays_daily_only_and_disjoint(self):
         # REQ-012: raw responses, SQLite and Triton evidence never mix into the

@@ -96,6 +96,8 @@ class _Page:
                 return
             self.data, self.has_next = json.loads(raw)
             self.tag = tag
+            with cache._lock:
+                cache.stats[f"{kind}_eligible"] += 1
         except (ValueError, TypeError, zlib.error, RecursionError):
             return
 

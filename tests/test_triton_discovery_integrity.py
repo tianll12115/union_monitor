@@ -126,7 +126,7 @@ class DiscoveryIntegrityTests(unittest.TestCase):
                 start, end = map(dashboard.dt, query["created"][0].split(".."))
                 if start < end:
                     return {"total_count": 1000}, {}
-                if self.gate and query["per_page"] == ["1"]:
+                if self.gate and query["page"] == ["1"]:
                     self.gate.wait()
                 return {"total_count": 1, "workflow_runs": [{"id": int(start.timestamp())}]}, {}
 
@@ -136,6 +136,8 @@ class DiscoveryIntegrityTests(unittest.TestCase):
         self.assertEqual(interval_runs(serial, at, end),
                          interval_runs(parallel, at, end, parallelism=4))
         self.assertEqual(Counter(serial.requests), Counter(parallel.requests))
+        self.assertEqual(len(serial.requests), 7)
+        self.assertTrue(all("&per_page=100&page=1" in path for path in serial.requests))
 
     def test_empty_or_invalid_pages_are_rejected(self):
         from triton.discovery import interval_runs
@@ -153,13 +155,17 @@ class DiscoveryIntegrityTests(unittest.TestCase):
 
     def test_approximate_count_is_not_an_exact_page_length_contract(self):
         from triton.discovery import interval_runs
+        calls = []
 
         class API:
             def get(self, path):
+                calls.append(path)
                 return {"total_count": 7, "workflow_runs": [{"id": 1}]}, {}
 
         at = dashboard.dt("2026-11-10T00:00:00Z")
         self.assertEqual(interval_runs(API(), at, at, "pull_request"), [{"id": 1}])
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0].endswith("&per_page=100&page=1"))
 
     def test_saturated_40000_count_splits_instead_of_requesting_page_401(self):
         from triton.discovery import interval_runs
@@ -185,8 +191,6 @@ class DiscoveryIntegrityTests(unittest.TestCase):
             def get(self, path):
                 q = parse_qs(urlsplit(path).query)
                 page = int(q.get("page", [1])[0])
-                if q["per_page"] == ["1"]:
-                    return {"total_count": 2}, {}
                 return {"total_count": 2, "workflow_runs": [{"id": 1}]}, ({"Link": '<https://api.github.com/next?page=2>; rel="next"'} if page == 1 else {})
 
         at = dashboard.dt("2026-11-10T00:00:00Z")
@@ -254,8 +258,10 @@ class DiscoveryIntegrityTests(unittest.TestCase):
         rows = [run(5)]
 
         class API:
+            paths = []
+
             def get(self, path):
-                self.path = path
+                self.paths.append(path)
                 return {"total_count": len(rows), "workflow_runs": rows}, {}
 
         api = API()
@@ -264,11 +270,91 @@ class DiscoveryIntegrityTests(unittest.TestCase):
                                    rerun_lookback=dashboard.timedelta(days=14))
         # The query starts at the published floor, not 2008: enumerating every
         # historical attempt produced 3745 candidates and exhausted the quota.
-        self.assertIn("created=2026-10-26", api.path)
+        self.assertIn("created=2026-10-26", api.paths[0])
         self.assertEqual([r["id"] for r in result], [5])
         self.assertEqual(api.discovery_evidence["creation_floor"], "2026-10-26T00:00:00Z")
         self.assertEqual(api.discovery_evidence["rerun_lookback_days"], 14)
         self.assertIn("may be missed", api.discovery_evidence["boundary"])
+
+    def test_day_partitions_cover_exact_bounds_and_keep_older_reruns(self):
+        from collections import Counter
+        from triton.discovery import full_history_runs
+
+        start = dashboard.dt("2026-11-09T08:15:02+08:00")
+        cutoff = dashboard.dt("2026-11-12T00:00:00Z")
+        lookback = dashboard.timedelta(days=90)
+        second = dashboard.timedelta(seconds=1)
+        floor = (start - lookback).astimezone(dashboard.UTC)
+        day_end = floor.replace(hour=23, minute=59, second=59)
+        points = [floor - second, floor, day_end, day_end + second, start, cutoff, cutoff + second]
+        rows = [run(number, attempt=2 if created == floor else 1, created=dashboard.iso(created),
+                    started=dashboard.iso(start) if created == floor else None)
+                for number, created in enumerate(points)]
+
+        class API:
+            def __init__(self):
+                self.bounds = []
+
+            def get(self, path):
+                query = parse_qs(urlsplit(path).query)
+                if query["per_page"] != ["100"] or query["page"] != ["1"]:
+                    raise AssertionError(f"unexpected count probe or page: {query}")
+                lower, upper = map(dashboard.dt, query["created"][0].split(".."))
+                self.bounds.append((lower, upper))
+                records = [row for row in rows if lower <= dashboard.dt(row["created_at"]) <= upper]
+                count = 1000 if (lower, upper) == (floor, cutoff) else len(records)
+                return {"total_count": count, "workflow_runs": records}, {}
+
+        serial, parallel = API(), API()
+        actual = full_history_runs(parallel, start, cutoff, rerun_lookback=lookback, parallelism=4)
+        self.assertEqual(actual, full_history_runs(serial, start, cutoff, rerun_lookback=lookback))
+        self.assertEqual(actual, [rows[1], rows[4], rows[5]])
+        self.assertEqual(Counter(serial.bounds), Counter(parallel.bounds))
+        self.assertEqual(serial.bounds[0], (floor, cutoff))
+        daily = serial.bounds[1:]
+        self.assertEqual(daily[0], (floor, day_end))
+        self.assertEqual(daily[-1], (cutoff, cutoff))
+        self.assertTrue(all(right[0] == left[1] + second for left, right in zip(daily, daily[1:])))
+        self.assertEqual(serial.discovery_evidence, parallel.discovery_evidence)
+        self.assertEqual(serial.discovery_evidence["enumerated_runs"], 5)
+        self.assertEqual(serial.discovery_evidence["candidate_runs"], 3)
+
+    def test_empty_and_sparse_horizons_only_page_the_full_range(self):
+        from triton.discovery import full_history_runs
+
+        start = dashboard.dt("2026-11-09T00:00:00Z")
+        cutoff = dashboard.dt("2026-11-12T00:00:00Z")
+        lookback = dashboard.timedelta(days=90)
+        full_range = f"{dashboard.iso(start - lookback)}..{dashboard.iso(cutoff)}"
+        for count, pages in ((0, 1), (1, 1), (105, 2)):
+            with self.subTest(count=count):
+                rows = [run(index) for index in range(count)]
+                queries = []
+
+                def get(path):
+                    query = parse_qs(urlsplit(path).query)
+                    queries.append(query)
+                    page = int(query["page"][0])
+                    return {"total_count": count, "workflow_runs": rows[100 * (page - 1):100 * page]}, {}
+
+                api = SimpleNamespace(get=get)
+                self.assertEqual(full_history_runs(api, start, cutoff, lookback, parallelism=4), rows)
+                self.assertEqual(len(queries), pages)
+                self.assertTrue(all(query["created"] == [full_range] for query in queries))
+
+    def test_first_page_link_keeps_an_empty_follow_up_fail_closed(self):
+        from triton.discovery import interval_runs
+        from unittest.mock import Mock
+
+        client = Mock()
+        client.get.side_effect = [
+            ({"total_count": 1, "workflow_runs": [{"id": 1}]}, {"Link": '<next>; rel="next"'}),
+            ({"workflow_runs": []}, {}),
+        ]
+        at = dashboard.dt("2026-11-10T00:00:00Z")
+        with self.assertRaisesRegex(RuntimeError, "empty page contradicts"):
+            interval_runs(client, at, at)
+        self.assertEqual(client.get.call_count, 2)
 
     def test_full_history_rejects_missing_creation_evidence(self):
         from triton.discovery import full_history_runs

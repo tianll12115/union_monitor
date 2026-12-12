@@ -2,8 +2,9 @@
 
 from bisect import bisect_left
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from fnmatch import fnmatchcase
+from threading import Lock
 from urllib.parse import urlencode
 
 
@@ -233,6 +234,43 @@ def _complete_pr_projection(pr):
     )
 
 
+def _read_records(read_record, ordered, workers):
+    if workers <= 1 or len(ordered) <= 1:
+        return list(map(read_record, ordered))
+
+    records = [None] * len(ordered)
+    remaining = iter(enumerate(ordered))
+    lock = Lock()
+    stopped = False
+
+    def observe():
+        nonlocal stopped
+        while True:
+            with lock:
+                task = None if stopped else next(remaining, None)
+            if task is None:
+                return
+            index, item = task
+            try:
+                records[index] = read_record(item)
+            except Exception:
+                with lock:
+                    stopped = True
+                raise
+
+    # Workers refill independently, without leaving queued PRs after a failure.
+    # All reads still use the same Client and its aggregate rate limit.
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        try:
+            completions = as_completed(pool.submit(observe) for _ in range(min(workers, len(ordered))))
+            for future in completions:
+                future.result()
+        finally:
+            with lock:
+                stopped = True
+    return records
+
+
 def collect_repository(client, repository, config, start, cutoff, *, workers=1):
     """Read the PR cohort independently from the Actions run population."""
     from metrics import ms
@@ -323,16 +361,7 @@ def collect_repository(client, repository, config, start, cutoff, *, workers=1):
             "feedback": feedback, "runs": normalized,
         }
 
-    # All workers use one Client, which bounds the aggregate request rate.
-    # Submit one bounded group at a time so a failed record stops further PRs.
-    ordered = sorted(selected.items())
-    if workers > 1 and len(ordered) > 1:
-        records = []
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for offset in range(0, len(ordered), workers):
-                records.extend(pool.map(read_record, ordered[offset:offset + workers]))
-    else:
-        records = list(map(read_record, ordered))
+    records = _read_records(read_record, sorted(selected.items()), workers)
 
     return {
         "meta": {

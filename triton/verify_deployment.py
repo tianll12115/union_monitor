@@ -57,7 +57,7 @@ def verify_triton(site, triton_manifest, *, fetch_resource=None):
     return record
 
 
-def _required_files_from_index(index_bytes, url):
+def _index_requirements(index_bytes, url):
     """Derive the required file set from the published index itself (A03).
 
     The manifest's declared table must cover everything the index references,
@@ -68,11 +68,11 @@ def _required_files_from_index(index_bytes, url):
     try:
         index = json.loads(index_bytes.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as error:
-        return set(), [f"repositories.json at {url} is not valid JSON: {error}"]
+        return {}, set(), {}, [f"repositories.json at {url} is not valid JSON: {error}"]
     repositories = index.get("repositories") if isinstance(index, dict) else None
     if not isinstance(repositories, list) or not repositories:
-        return set(), [f"repositories.json at {url} has no repositories list "
-                       "to derive the required files from"]
+        return {}, set(), {}, [f"repositories.json at {url} has no repositories list "
+                               "to derive the required files from"]
     required = {"repositories.json"}
     if index.get("actions_snapshot") is True:
         required.add("ubs-actions.json")
@@ -80,7 +80,11 @@ def _required_files_from_index(index_bytes, url):
         snapshot = entry.get("snapshot") if isinstance(entry, dict) else None
         if snapshot:
             required.add(snapshot)
-    return required, []
+    try:
+        shards = validate_bundle.actions_shard_owners(index)
+    except ValueError as error:
+        return index, required, {}, [f"repositories.json at {url}: {error}"]
+    return index, required | shards.keys(), shards, []
 
 
 def verify_ubs(site, ubs_manifest, *, fetch_resource=None):
@@ -100,18 +104,45 @@ def verify_ubs(site, ubs_manifest, *, fetch_resource=None):
     base = site.rstrip("/") + "/data/"
     index_url = base + "repositories.json"
     index_bytes = fetch_resource(index_url)
-    required, problems = _required_files_from_index(index_bytes, index_url)
+    index, required, shards, problems = _index_requirements(index_bytes, index_url)
+    captured = {"repositories.json": index_bytes}
+    actions_snapshot = None
+    if shards:
+        actions_url = base + "ubs-actions.json"
+        try:
+            raw = fetch_resource(actions_url)
+            payload = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError) as error:
+            raise DeploymentMismatch(f"ubs-actions.json at {actions_url}: cannot load full UBS Actions snapshot ({error})") from error
+        captured["ubs-actions.json"] = raw
+        if validate_bundle.valid_actions_snapshot(payload, index):
+            actions_snapshot = payload
+        else:
+            problems.append(f"ubs-actions.json at {actions_url}: not a complete UBS Actions snapshot")
 
     def digest_file(rel):
-        raw = index_bytes if rel == "repositories.json" else fetch_resource(base + rel)
-        return rel, sha256_bytes(raw)
+        url = base + rel
+        try:
+            raw = captured[rel] if rel in captured else fetch_resource(url)
+        except OSError as error:
+            return rel, None, f"{rel} at {url}: cannot fetch published file ({error})"
+        if rel in shards and actions_snapshot is not None:
+            try:
+                matches = validate_bundle.valid_actions_shard(json.loads(raw.decode("utf-8")), actions_snapshot, shards[rel])
+            except ValueError:
+                matches = False
+            if not matches:
+                return rel, None, f"{rel} at {url}: does not match the full UBS Actions snapshot for {shards[rel]}"
+        return rel, sha256_bytes(raw), None
 
     checked = []
     with ThreadPoolExecutor(max_workers=UBS_FETCH_WORKERS) as pool:
-        for rel, actual in pool.map(digest_file, sorted(set(files) | required)):
+        for rel, actual, problem in pool.map(digest_file, sorted(set(files) | required)):
             url = base + rel
             digest = files.get(rel)
-            if digest is None:
+            if problem is not None:
+                problems.append(problem)
+            elif digest is None:
                 problems.append(f"{rel} at {url}: required by the published index "
                                 "but absent from this build's manifest")
             elif actual != digest:

@@ -42,6 +42,32 @@ test('only a valid same-version Actions overview can pair with a full snapshot',
   assert.equal(actions.sameSnapshot(overview, {...overview, window: {...overview.window, end_at: start}}), false);
 });
 
+test('a shard must use the indexed repository path, version and PR identities', () => {
+  const start = '2026-11-07T07:30:00+08:00', end = '2026-12-07T07:30:00+08:00';
+  const repository = 'openeuler/OmniStateStore', id = 'gitcode:' + repository;
+  const entry = {name: 'OmniStateStore', repository};
+  const path = 'repos/actions/OmniStateStore.json';
+  const index = {repositories: [entry], actions_shards: {[id]: path}};
+  assert.equal(actions.shardPath(index, entry), path);
+  assert.equal(actions.shardPath(index, {...entry, name: '../OmniStateStore'}), null);
+  assert.equal(actions.shardPath(index, {...entry, name: 'omnistatestore'}), null);
+  assert.equal(actions.shardPath(index, {...entry, repository: 42}), null);
+  assert.equal(actions.shardPath({...index, actions_shards: {[id]: '../other.json'}}, entry), null);
+  assert.equal(actions.shardPath({repositories: [entry]}, entry), null);
+  const overview = {project_id: 'ubs', collector: 'gitcode-actions-v1', collected_at: end,
+    snapshot_id: 'a'.repeat(64), window: {start_at: start, end_at: end}, errors: [],
+    repositories: {[id]: {meta: {profile: 'ubs-actions-first-feedback-v1', repository,
+      start_ms: Date.parse(start), end_ms: Date.parse(end), expected_prs: 1, collected_prs: 1},
+      prs: [{number: 42, repository, feedback: {}, runs: []}]}}};
+  const detail = structuredClone(overview);
+  assert.equal(actions.validShard(detail, overview, entry), true);
+  assert.equal(actions.validShard(detail, null, entry), false);
+  assert.equal(actions.project(detail).snapshots.OmniStateStore.meta.snapshot_id, detail.snapshot_id);
+  assert.equal(actions.validShard({...detail, snapshot_id: 'b'.repeat(64)}, overview, entry), false);
+  detail.repositories[id].prs[0].number++;
+  assert.equal(actions.validShard(detail, overview, entry), false);
+});
+
 test('projects Actions data onto existing repository and PR views without choosing a later run', () => {
   const run = (id, elapsed) => ({id, start_ms: 1000, end_ms: 1000 + elapsed, status: 'failed', jobs: []});
   const pr = make(9, 100, 900, run('first', 20));

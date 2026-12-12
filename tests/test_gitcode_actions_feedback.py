@@ -169,7 +169,7 @@ class CollectionTests(unittest.TestCase):
 
     def test_parallel_pr_reads_keep_snapshot_and_request_counts_identical(self):
         from collections import Counter
-        from threading import Barrier, Lock
+        from threading import Barrier, Event, Lock
         from monitor.adapters.gitcode_actions import collect_repository
 
         date = "2026-12-01T00:00:00Z"
@@ -185,6 +185,7 @@ class CollectionTests(unittest.TestCase):
                 self.barrier = barrier
                 self.calls = Counter()
                 self.lock = Lock()
+                self.refilled = Event()
 
             def pages(self, path, params=None):
                 self.calls[path] += 1
@@ -197,8 +198,13 @@ class CollectionTests(unittest.TestCase):
                     return {"total_count": len(runs), "workflow_runs": list(runs.values())}
                 _, number = url.rsplit("/", 1)
                 if "/pulls/" in url:
-                    if self.barrier is not None and int(number) <= 4:
-                        self.barrier.wait(timeout=5)
+                    if self.barrier is not None:
+                        if int(number) <= 4:
+                            self.barrier.wait(timeout=5)
+                        if number == "1" and not self.refilled.wait(timeout=5):
+                            raise TimeoutError("fifth PR did not start while the first PR was pending")
+                        if number == "5":
+                            self.refilled.set()
                     return pulls[int(number)]
                 return runs[number]
 
@@ -211,6 +217,40 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(snapshot, collect_repository(serial, *options))
         self.assertEqual(parallel.calls, serial.calls)
         self.assertEqual([pr["number"] for pr in snapshot["prs"]], list(range(1, 7)))
+
+    def test_worker_failure_stops_new_reads_and_keeps_original_error(self):
+        from concurrent.futures import as_completed
+        from threading import Barrier, Event, Lock
+        from unittest.mock import patch
+
+        from monitor.adapters.gitcode_actions import _read_records
+
+        started = []
+        lock = Lock()
+        ready = Barrier(4)
+        release = Event()
+        failure = ValueError("Actions list/detail mismatch")
+
+        def read(index):
+            with lock:
+                started.append(index)
+            ready.wait(timeout=5)
+            if index == 0:
+                raise failure
+            if not release.wait(timeout=5):
+                raise TimeoutError("did not observe a peer failure")
+            return index
+
+        def observe_failure(futures):
+            for future in as_completed(futures):
+                release.set()
+                yield future
+
+        with patch("monitor.adapters.gitcode_actions.as_completed", observe_failure):
+            with self.assertRaises(ValueError) as caught:
+                _read_records(read, list(range(9)), workers=4)
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(sorted(started), [0, 1, 2, 3])
 
     def test_all_catalog_ubs_repositories_have_candidate_gate_config(self):
         import json
@@ -399,10 +439,11 @@ class CollectionTests(unittest.TestCase):
             pr = {"repository": "openeuler/ubs-engine", "number": 1, "base_branch": "master",
                   "state": "open", "created_ms": 1796083200000, "merged_ms": None,
                   "feedback": feedback, "runs": [run]}
+            meta = {"repository": pr["repository"], "expected_prs": 1, "collected_prs": 1}
             snapshot = {
                 "schema_version": 3, "project_id": "ubs", "collector": config["collector"],
                 "collected_at": "2026-12-06T23:30:10Z", "window": context.window_for(config), "errors": [],
-                "repositories": {identity: {"meta": {"expected_prs": 1, "collected_prs": 1}, "prs": [pr]}},
+                "repositories": {identity: {"meta": meta, "prs": [pr]}},
             }
             output.write_text(json.dumps(snapshot), encoding="utf-8")
             return {"collection_status": "success", "validation_status": "passed"}

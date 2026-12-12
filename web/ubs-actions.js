@@ -10,6 +10,7 @@
       start_ms: Date.parse(snapshot.window.start_at),
       end_ms: Date.parse(snapshot.window.end_at),
       generated_at: snapshot.collected_at,
+      snapshot_id: snapshot.snapshot_id || null,
       repositories: [],
     };
     const snapshots = {};
@@ -18,7 +19,8 @@
       index.repositories.push({name, repository: meta.repository, status: 'success'});
       snapshots[name] = {
         meta: {...meta, branch: [...new Set(prs.map(pr => pr.base_branch))].join(', '),
-          start_ms: index.start_ms, end_ms: index.end_ms, collected_at: index.generated_at},
+          start_ms: index.start_ms, end_ms: index.end_ms, collected_at: index.generated_at,
+          snapshot_id: index.snapshot_id},
         prs: prs.map(pr => {
           const events = [{id: 'create', kind: 'create', time_ms: pr.created_ms, source: 'PR.created_at'}];
           const issues = [];
@@ -96,7 +98,22 @@
       && overview.window.start_at === full.window.start_at && overview.window.end_at === full.window.end_at;
   }
 
-  const api = {validSnapshot, project, overviewOf, sameSnapshot};
+  function shardPath(index, entry) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(entry?.name ?? '') ||
+        typeof entry.repository !== 'string' || entry.repository.split('/').at(-1) !== entry.name) return null;
+    const expected = `repos/actions/${entry.name}.json`;
+    return index.actions_shards?.['gitcode:' + entry.repository] === expected ? expected : null;
+  }
+
+  function validShard(shard, overview, entry) {
+    const id = 'gitcode:' + entry.repository;
+    const expected = overview?.repositories?.[id]?.prs;
+    if (!Array.isArray(expected) || !validSnapshot(shard, [entry]) || !sameSnapshot(overview, shard)) return false;
+    const observed = shard.repositories[id].prs;
+    return observed.length === expected.length && observed.every((pr, i) => pr.number === expected[i].number);
+  }
+
+  const api = {validSnapshot, project, overviewOf, sameSnapshot, shardPath, validShard};
   if (typeof module !== 'undefined') module.exports = api;
   else root.UBSActions = api;
 })(typeof window !== 'undefined' ? window : globalThis);

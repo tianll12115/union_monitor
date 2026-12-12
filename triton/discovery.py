@@ -4,11 +4,17 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 
-def _interval_pages(api, path, declared):
+def _interval_pages(api, path):
     """Use actual pages/Link, never equality with an approximate total_count."""
     out, seen, page, required_next = [], set(), 1, False
     while True:
         data, headers = api.get(f"{path}&per_page=100&page={page}")
+        if page == 1:
+            declared = data.get("total_count") if isinstance(data, dict) else None
+            if type(declared) is not int or declared < 0:
+                raise RuntimeError(f"{path}: response has no usable total_count")
+            if declared >= 1000:
+                return None
         rows = data.get("workflow_runs") if isinstance(data, dict) else None
         if not isinstance(rows, list):
             raise RuntimeError(f"{path}: page {page} has no usable workflow_runs array")
@@ -30,7 +36,7 @@ def _interval_pages(api, path, declared):
         page += 1
 
 
-def interval_runs(api, start, end, event=None, *, parallelism=1):
+def interval_runs(api, start, end, event=None, *, parallelism=1, split_by_day=False):
     """Query inclusive whole-second partitions without gaps or infinite splits."""
     from .dashboard import iso
     start, end = start.replace(microsecond=0), end.replace(microsecond=0)
@@ -39,17 +45,14 @@ def interval_runs(api, start, end, event=None, *, parallelism=1):
     created = quote(f"{iso(start)}..{iso(end)}", safe="")
     event_filter = f"event={quote(event, safe='')}&" if event else ""
     path = f"/actions/runs?{event_filter}created={created}"
-    first, _ = api.get(path + "&per_page=1")
-    count = first.get("total_count") if isinstance(first, dict) else None
-    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
-        raise RuntimeError(f"{path}: response has no usable total_count")
-    if count < 1000:
-        rows = _interval_pages(api, path, count)
-        if rows is not None:
-            return rows
+    rows = _interval_pages(api, path)
+    if rows is not None:
+        return rows
     seconds = int((end - start).total_seconds())
     if seconds == 0:
         raise RuntimeError(f"{path}: single-second interval reaches GitHub's result cap")
+    if split_by_day:
+        return _daily_runs(api, start, end, event, parallelism)
     middle = start + timedelta(seconds=seconds // 2)
     right_start = middle + timedelta(seconds=1)
     if parallelism <= 1:
@@ -60,6 +63,28 @@ def interval_runs(api, start, end, event=None, *, parallelism=1):
         left = pool.submit(interval_runs, api, start, middle, event, parallelism=parallelism // 2)
         right = interval_runs(api, right_start, end, event, parallelism=parallelism - parallelism // 2)
         return left.result() + right
+
+
+def _day_intervals(start, end):
+    """Keep complete UTC days stable while preserving the exact window edges."""
+    start = start.astimezone(timezone.utc).replace(microsecond=0)
+    end = end.astimezone(timezone.utc).replace(microsecond=0)
+    while start <= end:
+        midnight = start.replace(hour=0, minute=0, second=0) + timedelta(days=1)
+        yield start, min(end, midnight - timedelta(seconds=1))
+        start = midnight
+
+
+def _daily_runs(api, start, end, event, parallelism):
+    intervals = _day_intervals(start, end)
+
+    def read(bounds):
+        return interval_runs(api, *bounds, event)
+
+    if parallelism <= 1:
+        return [row for part in map(read, intervals) for row in part]
+    with ThreadPoolExecutor(max_workers=parallelism) as pool:
+        return [row for part in pool.map(read, intervals) for row in part]
 
 
 def full_history_runs(api, start, end, rerun_lookback=None, *, parallelism=1):
@@ -81,7 +106,7 @@ def full_history_runs(api, start, end, rerun_lookback=None, *, parallelism=1):
     from .dashboard import dt, iso
     origin = (datetime(2008, 1, 1, tzinfo=timezone.utc) if rerun_lookback is None
               else start - rerun_lookback)
-    rows = interval_runs(api, origin, end, parallelism=parallelism)
+    rows = interval_runs(api, origin, end, parallelism=parallelism, split_by_day=rerun_lookback is not None)
     unique = {}
     identity_fields = ("id", "run_attempt", "event", "created_at", "run_started_at", "updated_at", "head_sha", "workflow_id", "path")
     for row in rows:

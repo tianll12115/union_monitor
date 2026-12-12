@@ -57,6 +57,13 @@ def run(run_id, name, sha, created, updated, status="completed", conclusion="suc
     }
 
 
+def discovery_page(path, rows):
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+    lower, upper = map(dt, query["created"][0].split(".."))
+    matched = [row for row in rows if lower <= dt(row["created_at"]) <= upper]
+    return {"total_count": len(matched), "workflow_runs": matched}, {}
+
+
 class GitHubRetryTests(unittest.TestCase):
     class _Response:
         headers = {"Content-Type": "application/json"}
@@ -595,11 +602,9 @@ class CollectWindowTests(unittest.TestCase):
             paths.append(url)
             if re.search(r"/attempts/\d+$", url):
                 return {**inside, "run_attempt": 1, "run_started_at": inside["created_at"], "updated_at": inside["created_at"]}, {}
-            if url.endswith("per_page=1"):
-                return {"total_count": len(runs), "workflow_runs": runs}, {}
             if "/jobs" in url:
                 return {"total_count": 0, "jobs": []}, {}
-            return {"workflow_runs": runs}, {}
+            return discovery_page(url, runs)
 
         tmp = Path(tempfile.mkdtemp(prefix="triton-collect-"))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
@@ -699,13 +704,11 @@ class AttemptEnumerationTests(unittest.TestCase):
                 return {**run, "run_attempt": attempt, "run_started_at": min(starts) if starts else None,
                         "updated_at": max(ends) if ends else None,
                         "conclusion": "failure" if any(j.get("conclusion") == "failure" for j in jobs) else "success"}, {}
-            if url.endswith("per_page=1"):
-                return {"total_count": 1, "workflow_runs": [run]}, {}
             if "/jobs" in url:
                 attempt = int(re.search(r"/attempts/(\d+)/jobs", url).group(1))
                 jobs = jobs_by_attempt[attempt]
                 return {"total_count": len(jobs), "jobs": jobs}, {}
-            return {"total_count": 1, "workflow_runs": [run]}, {}
+            return discovery_page(url, [run])
 
         tmp = Path(tempfile.mkdtemp(prefix="triton-attempts-"))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
@@ -769,11 +772,9 @@ class AttemptEnumerationTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
 
         def fake_get(self, url):
-            if url.endswith("per_page=1"):
-                return {"total_count": 1, "workflow_runs": [run]}, {}
             if "/jobs" in url:
                 return {"total_count": 0, "jobs": []}, {}
-            return {"workflow_runs": [run]}, {}
+            return discovery_page(url, [run])
 
         def fake_resolve(*args, **kwargs):
             raise ValueError("PR identity unresolved/ambiguous: {'matches': []}")
@@ -824,11 +825,9 @@ class CoverageLedgerMigrationTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
 
         def fake_get(self, url):
-            if url.endswith("per_page=1"):
-                return {"total_count": 1, "workflow_runs": [run_row]}, {}
             if "/jobs" in url:
                 return {"total_count": 0, "jobs": []}, {}
-            return {"workflow_runs": [run_row]}, {}
+            return discovery_page(url, [run_row])
 
         pr_fields = {"pr": 42, "pr_url": "https://github.com/example/pull/42",
                      "pr_title": "Ledger", "base_branch": "main", "head_sha": "abc",
@@ -861,9 +860,7 @@ class CoverageLedgerMigrationTests(unittest.TestCase):
         (tmp / "enriched-runs.json").write_text(json.dumps(previous), encoding="utf-8")
 
         def fake_get(self, url):
-            if url.endswith("per_page=1"):
-                return {"total_count": 0, "workflow_runs": []}, {}
-            return {"workflow_runs": []}, {}
+            return discovery_page(url, [])
 
         recovered = {"pr": 99, "pr_url": "https://github.com/example/pull/99",
                      "pr_title": "Recovered", "base_branch": "main", "head_sha": "def",

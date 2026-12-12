@@ -12,13 +12,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 import validate_bundle
+from monitor.publish_ubs_actions import overview_snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'validate_bundle.py'
 
 SHARED_CACHE_PATHS = (
     'web/data/repositories.json', 'web/data/repos', 'web/data/snapshot.json',
-    'web/data/ubs-manifest.json', 'data/repositories.json', 'data/repos', 'data/snapshot.json',
+    'web/data/ubs-manifest.json', 'web/data/ubs-actions.json', 'data/repositories.json',
+    'data/repos', 'data/snapshot.json',
 )
 
 
@@ -50,6 +52,35 @@ def write_bundle(root, repos=('ubs-engine', 'ubs-comm'), *, compat=True, mirrors
         for name in repos:
             (data / 'repos' / (name + '.json')).write_bytes((web / 'repos' / (name + '.json')).read_bytes())
         (data / 'snapshot.json').write_bytes((web / 'snapshot.json').read_bytes())
+
+
+def sharded_actions_files(names=('ubs-engine', 'OmniStateStore'), snapshot_id='a' * 64):
+    repositories = [{'name': name, 'repository': 'openeuler/' + name, 'status': 'pending'} for name in names]
+    snapshot = {
+        'project_id': 'ubs', 'collector': 'gitcode-actions-v1', 'errors': [],
+        'snapshot_id': snapshot_id, 'collected_at': '2026-10-09T00:00:00Z',
+        'window': {'start_at': '2026-10-08T00:00:00Z', 'end_at': '2026-10-09T00:00:00Z'},
+        'repositories': {'gitcode:' + entry['repository']: {
+            'meta': {'repository': entry['repository']},
+            'prs': [{'number': number, 'runs': [{'id': number, 'jobs': [
+                {'name': 'check', 'duration_ms': 1}]}]}],
+        } for number, entry in enumerate(repositories, 1)},
+    }
+    paths = {'gitcode:' + entry['repository']: f"repos/actions/{entry['name']}.json" for entry in repositories}
+    index = {'actions_snapshot': True, 'repositories': repositories,
+             'actions_overview': overview_snapshot(snapshot), 'actions_shards': paths}
+    files = {'repositories.json': index, 'ubs-actions.json': snapshot}
+    for identity, relative in paths.items():
+        files[relative] = {**snapshot, 'repositories': {identity: snapshot['repositories'][identity]}}
+    return {relative: json.dumps(payload).encode('utf-8') for relative, payload in files.items()}
+
+
+def write_actions_files(root, files):
+    web = root / 'web' / 'data'
+    for relative, body in files.items():
+        path = web / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
 
 
 def run_verifier(root, *flags):
@@ -95,8 +126,6 @@ class BundleVerifierTests(unittest.TestCase):
         self.assertIn('ubs-actions.json', manifest['files'])
 
     def test_actions_overview_must_match_the_full_snapshot_before_publishing(self):
-        from monitor.publish_ubs_actions import overview_snapshot
-
         write_bundle(self.tmp, mirrors=False)
         web = self.tmp / 'web' / 'data'
         index_path = web / 'repositories.json'
@@ -122,6 +151,113 @@ class BundleVerifierTests(unittest.TestCase):
                 code, logs = verify_in_process(self.tmp)
                 self.assertEqual(code, 1)
                 self.assertIn('not a complete UBS Actions snapshot', logs)
+
+    def test_actions_shards_are_required_and_bound_to_the_full_snapshot(self):
+        files = sharded_actions_files()
+        write_actions_files(self.tmp, files)
+        fingerprint, digests, _, errors = validate_bundle.verify(self.tmp)
+        self.assertEqual(errors, 0)
+        self.assertEqual(dict(digests), {rel: hashlib.sha256(raw).hexdigest() for rel, raw in files.items()})
+        web = self.tmp / 'web' / 'data'
+        validate_bundle.write_manifest(web, digests, fingerprint)
+        relative = 'repos/actions/OmniStateStore.json'
+        shard = web / relative
+        shard.unlink()
+        code, logs = verify_in_process(self.tmp)
+        self.assertEqual(code, 1)
+        self.assertIn('missing snapshot', logs)
+        self.assertIn(shard.name, logs)
+
+    def test_actions_shard_must_have_the_same_generation_identity_and_jobs(self):
+        files = sharded_actions_files()
+        relative = 'repos/actions/ubs-engine.json'
+        for reason in ('version', 'full-cohort', 'job type', 'wrong repo metadata', 'nonfinite duration'):
+            with self.subTest(reason=reason):
+                shard = json.loads(files[relative])
+                if reason == 'version':
+                    shard['snapshot_id'] = 'b' * 64
+                elif reason == 'full-cohort':
+                    shard = json.loads(files['ubs-actions.json'])
+                elif reason == 'job type':
+                    shard['repositories']['gitcode:openeuler/ubs-engine']['prs'][0]['runs'][0]['jobs'][0]['duration_ms'] = True
+                elif reason == 'nonfinite duration':
+                    shard['repositories']['gitcode:openeuler/ubs-engine']['prs'][0]['runs'][0]['jobs'][0]['duration_ms'] = float('nan')
+                else:
+                    shard['repositories']['gitcode:openeuler/ubs-engine']['meta']['repository'] = 'openeuler/ubs-comm'
+                write_actions_files(self.tmp, files | {relative: json.dumps(shard).encode()})
+                code, logs = verify_in_process(self.tmp)
+                self.assertEqual(code, 1)
+                self.assertIn('does not match the full UBS Actions snapshot', logs)
+                self.assertIn('ubs-engine.json', logs)
+
+    def test_actions_shard_descriptor_rejects_invalid_mappings(self):
+        files = sharded_actions_files()
+        expected_paths = json.loads(files['repositories.json'])['actions_shards']
+        for marker, paths, overview in (
+            (False, expected_paths, True),
+            (True, expected_paths, False),
+            (True, [], True),
+            (True, {}, True),
+            (True, expected_paths | {'gitcode:openeuler/openeuler-unknown': 'repos/actions/unknown.json'}, True),
+            (True, expected_paths | {'gitcode:openeuler/ubs-engine': 'repos/actions/ubs-comm.json'}, True),
+            (True, expected_paths | {'gitcode:openeuler/OmniStateStore': 'repos/actions/omnistatestore.json'}, True),
+        ):
+            with self.subTest(marker=marker, paths=paths, overview=overview):
+                index = json.loads(files['repositories.json'])
+                index['actions_snapshot'] = marker
+                index['actions_shards'] = paths
+                if not overview:
+                    index.pop('actions_overview')
+                write_actions_files(self.tmp, files | {'repositories.json': json.dumps(index).encode()})
+                code, logs = verify_in_process(self.tmp)
+                self.assertEqual(code, 1)
+                self.assertIn('actions_shards', logs)
+
+    def test_actions_shards_cannot_share_a_path_with_a_legacy_snapshot(self):
+        files = sharded_actions_files()
+        index = json.loads(files['repositories.json'])
+        index['repositories'][0]['snapshot'] = 'repos/actions/ubs-engine.json'
+        write_actions_files(self.tmp, files | {'repositories.json': json.dumps(index).encode()})
+        code, logs = verify_in_process(self.tmp)
+        self.assertEqual(code, 1)
+        self.assertIn('duplicate snapshot reference', logs)
+
+    def test_actions_shards_require_consistent_repository_identity_and_metadata(self):
+        files = sharded_actions_files()
+        relative = 'repos/actions/ubs-engine.json'
+        index = json.loads(files['repositories.json'])
+        for repository, detail in ((None, 'invalid repository identity'), ('/ubs-engine', 'inconsistent identity')):
+            with self.subTest(repository=repository):
+                altered = {**index, 'repositories': [{**index['repositories'][0], 'repository': repository},
+                                                      index['repositories'][1]]}
+                write_actions_files(self.tmp, files | {'repositories.json': json.dumps(altered).encode()})
+                code, logs = verify_in_process(self.tmp)
+                self.assertEqual(code, 1)
+                self.assertIn(detail, logs)
+        snapshot = json.loads(files['ubs-actions.json'])
+        identity = 'gitcode:openeuler/ubs-engine'
+        snapshot['repositories'][identity]['meta']['repository'] = 'openeuler/wrong'
+        index['actions_overview'] = overview_snapshot(snapshot)
+        shard = {**snapshot, 'repositories': {identity: snapshot['repositories'][identity]}}
+        write_actions_files(self.tmp, files | {'repositories.json': json.dumps(index).encode(),
+                                             'ubs-actions.json': json.dumps(snapshot).encode(),
+                                             relative: json.dumps(shard).encode()})
+        code, logs = verify_in_process(self.tmp)
+        self.assertEqual(code, 1)
+        self.assertIn('does not match the full UBS Actions snapshot', logs)
+
+    def test_actions_shard_cannot_resolve_outside_public_data(self):
+        write_actions_files(self.tmp, sharded_actions_files())
+        relative = self.tmp / 'web/data/repos/actions/ubs-engine.json'
+        resolve = Path.resolve
+
+        def resolved(path, *args, **kwargs):
+            return self.tmp / 'external.json' if path == relative else resolve(path, *args, **kwargs)
+
+        with patch.object(Path, 'resolve', resolved):
+            code, logs = verify_in_process(self.tmp)
+        self.assertEqual(code, 1)
+        self.assertIn('actions_shards references a snapshot outside web/data', logs)
 
     def test_consistent_bundle_passes_with_fingerprint(self):
         write_bundle(self.tmp)

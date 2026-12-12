@@ -5,6 +5,7 @@ Actions cache key family ``ubs-snapshots-v1-*`` and publish to Pages:
 
     web/data/repositories.json   index — entry point for every UBS view
     web/data/repos/<name>.json   per-repository snapshots referenced by the index
+    web/data/repos/actions/      version-bound Actions shards when indexed
     web/data/snapshot.json       ubs-engine compat snapshot (published copy)
     web/data/ubs-manifest.json   fingerprint binding index+snapshots to one artifact
 
@@ -45,7 +46,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
-from monitor.publish_ubs_actions import overview_snapshot
+from monitor.publish_ubs_actions import actions_shard_path, overview_snapshot, repository_snapshot
 
 from repository_store import atomic_write
 
@@ -91,8 +92,33 @@ def load_index(web):
     return index
 
 
+def actions_shard_owners(index):
+    """Resolve the optional Actions descriptor to canonical path-to-repository pairs."""
+    if 'actions_shards' not in index:
+        return {}
+    overview = index.get('actions_overview')
+    snapshot_id = overview.get('snapshot_id') if isinstance(overview, dict) else None
+    if (index.get('actions_snapshot') is not True or not isinstance(snapshot_id, str)
+            or not re.fullmatch(r'[a-f0-9]{64}', snapshot_id)):
+        raise ValueError('actions_shards requires a versioned Actions overview and full snapshot')
+    paths = {}
+    for entry in index['repositories']:
+        repository = entry.get('repository') if isinstance(entry, dict) else None
+        if not isinstance(repository, str) or repository.count('/') != 1:
+            raise ValueError(f'actions_shards has invalid repository identity {repository!r}')
+        owner, name = repository.split('/')
+        if not owner or entry.get('name') != name:
+            raise ValueError(f'actions_shards has inconsistent identity for {repository!r}')
+        paths['gitcode:' + repository] = actions_shard_path(repository)
+    if (index['actions_shards'] != paths or len(paths) != len(index['repositories'])
+            or len({path.casefold() for path in paths.values()}) != len(paths)):
+        raise ValueError('actions_shards must map every indexed Actions repository to its own case-preserved path')
+    return {path: identity for identity, path in paths.items()}
+
+
 def bundle_targets(web, index):
     """Ordered snapshot targets: (relpath, path, required, expected_repository, expected_range)."""
+    shard_owners = actions_shard_owners(index)
     targets = [('repositories.json', web / 'repositories.json', True, None, None)]
     names, snapshot_paths = set(), set()
     web_root = web.resolve()
@@ -122,6 +148,13 @@ def bundle_targets(web, index):
     targets.append(('snapshot.json', web / 'snapshot.json', False, None, None))
     if index.get('actions_snapshot') is True:
         targets.append(('ubs-actions.json', web / 'ubs-actions.json', True, None, None))
+    for relative in shard_owners:
+        if relative in snapshot_paths:
+            raise ValueError(f'duplicate snapshot reference in the index: {relative}')
+        path = (web / relative).resolve()
+        if web_root not in path.parents:
+            raise ValueError(f'actions_shards references a snapshot outside web/data: {relative}')
+        targets.append((relative, path, True, None, None))
     return targets
 
 
@@ -143,6 +176,18 @@ def valid_actions_snapshot(payload, index):
         return False
 
 
+def valid_actions_shard(payload, snapshot, identity):
+    """Check the complete single-repository projection, including nested evidence."""
+    expected = repository_snapshot(snapshot, identity)
+    meta = expected['repositories'][identity].get('meta')
+    if not isinstance(meta, dict) or meta.get('repository') != identity.removeprefix('gitcode:'):
+        return False
+    # Canonical JSON distinguishes numeric values from booleans and ignores object key order.
+    try:
+        return json.dumps(payload, sort_keys=True, allow_nan=False) == json.dumps(expected, sort_keys=True, allow_nan=False)
+    except ValueError:
+        return False
+
 
 def verify(root, new_version=False):
     """Return (fingerprint, digests, manifest_state, error_count).
@@ -162,6 +207,8 @@ def verify(root, new_version=False):
         return None, [], 'absent', 1
     referenced = sum(1 for _, _, required, _, _ in targets if required)
     info(f'index ok: {len(index["repositories"])} repositories, {referenced} snapshots referenced')
+    shard_owners = {relative: identity for identity, relative in index.get('actions_shards', {}).items()}
+    actions_snapshot = None
     errors = check_mirror('repositories.json', data, web, index_bytes)
     digests = [('repositories.json', hashlib.sha256(index_bytes).hexdigest())]
     for rel, path, required, expected, expected_range in targets:
@@ -179,8 +226,15 @@ def verify(root, new_version=False):
             fail(f'{path} is not valid JSON: {error}')
             errors += 1
             continue
-        if rel == 'ubs-actions.json' and not valid_actions_snapshot(payload, index):
-            fail(f'{path} is not a complete UBS Actions snapshot')
+        if rel == 'ubs-actions.json':
+            if not valid_actions_snapshot(payload, index):
+                fail(f'{path} is not a complete UBS Actions snapshot')
+                errors += 1
+                continue
+            actions_snapshot = payload
+        if rel in shard_owners and (actions_snapshot is None
+                                    or not valid_actions_shard(payload, actions_snapshot, shard_owners[rel])):
+            fail(f'{path} does not match the full UBS Actions snapshot for {shard_owners[rel]}')
             errors += 1
             continue
         if expected is not None:
@@ -198,7 +252,7 @@ def verify(root, new_version=False):
                     errors += 1
                     continue
         digests.append((rel, hashlib.sha256(raw).hexdigest()))
-        if rel != 'ubs-actions.json':
+        if rel != 'ubs-actions.json' and rel not in shard_owners:
             errors += check_mirror(rel, data, web, raw)
     fingerprint = recompute_fingerprint({rel: digest for rel, digest in digests})
     errors += check_compat(data, web)

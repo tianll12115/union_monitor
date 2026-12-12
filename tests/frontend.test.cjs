@@ -84,9 +84,27 @@ test('ADR-010: detail CSV sidecar metadata binds the detail snapshot, not the gl
   assert.ok(source.includes("versionedMeta('PR 全部批次','PR #'+detailPR.number+' 全部已采集批次',detailPR.batches.length,'条',detailSnapshot)"),'the all-batch sidecar must bind detailSnapshot');
   assert.ok(source.includes("versionedMeta('选中批次任务','PR #'+detailPR.number+' 选中批次 Trigger #'+b.number,tasks.length,'条',detailSnapshot)"),'the batch-task sidecar must bind detailSnapshot');
   assert.ok(source.includes('const s=snap||snapshot'),'versionedMeta must prefer the passed snapshot over the global one');
-  assert.ok(source.includes('snapshot_fingerprint:s?.meta?.collected_at||null'),'the sidecar records the actual loaded snapshot fingerprint');
+  assert.ok(source.includes('snapshot_fingerprint:sourceId||s?.meta?.collected_at||null'),'the sidecar records the actual loaded snapshot fingerprint');
   assert.ok(source.includes("report_version:'ubs-export-report-v1'"),'the report version is independent of the profile version');
   assert.ok(source.includes("duration_unit:'ms'"),'duration columns are declared in ms to match the raw ms headers');
+});
+
+test('older Actions exports retain release provenance and newer details bind to the source generation',()=>{
+  const {createApp}=require('./helpers/app-harness.cjs');
+  const app=createApp();
+  app.run(`release={projects:{ubs:{snapshot_version:'published-legacy',window:{time_basis:'legacy-created'}}}};
+    repositoryIndex={actions_snapshot:true,snapshot_id:'current-actions'};
+    snapshot={meta:{profile:'ubs-actions-first-feedback-v1',collected_at:'previous-collection'}};`);
+  const legacy=app.run("versionedMeta('S 分析汇总','总览',1,'仓')");
+  assert.equal(legacy.snapshot_id,'published-legacy');
+  assert.equal(legacy.snapshot_fingerprint,'previous-collection');
+  assert.equal(legacy.time_basis,'legacy-created');
+  const current=app.run(`versionedMeta('PR 全部批次','PR #42',1,'条',
+    {meta:{profile:'ubs-actions-first-feedback-v1',snapshot_id:'detail-generation',collected_at:'detail-collection'}})`);
+  assert.equal(current.snapshot_id,'detail-generation');
+  assert.equal(current.snapshot_fingerprint,'detail-generation');
+  assert.equal(current.collected_at,'detail-collection');
+  assert.equal(current.time_basis,'pr_created_at');
 });
 
 test('REQ-010/A06: a stalled Triton JSON body cannot block a healthy UBS domain',async()=>{

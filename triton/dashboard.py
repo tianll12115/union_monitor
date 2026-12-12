@@ -468,8 +468,9 @@ def build_batches(runs, as_of, window_start=None):
 
 
 class GitHub:
-    def __init__(self, *, session=None):
+    def __init__(self, *, session=None, cache=None):
         self.session = session
+        self.cache = cache
         self._blocked_reason = None
         self.token = os.getenv("GH_TOKEN") or os.getenv("GITHUB_TOKEN")
         self.calls = 0
@@ -521,12 +522,16 @@ class GitHub:
         headers["Accept-Encoding"] = "gzip"
         data = json.dumps(payload).encode() if payload is not None else None
         if data is not None: headers["Content-Type"] = "application/json"
+        page = (self.cache.page(target, headers["X-GitHub-Api-Version"])
+                if self.cache is not None and data is None else None)
         for attempt in range(4):
             request = urllib.request.Request(target, data=data, headers=headers)
             if request.host != "api.github.com" or request.type != "https":
                 raise RuntimeError("Unexpected GitHub API origin")
             if self.token:
                 request.add_unredirected_header("Authorization", "Bearer " + self.token)
+            if page and page.tag:
+                request.add_unredirected_header("If-None-Match", page.tag)
             try:
                 self._reserve_request()
                 stream = (self.session.open(request) if self.session is not None and data is None
@@ -534,9 +539,24 @@ class GitHub:
                 with stream as response:
                     if response.headers.get("Content-Encoding", "").lower() == "gzip":
                         with gzip.GzipFile(fileobj=response) as body:
-                            return json.load(body), dict(response.headers)
-                    return json.load(response), dict(response.headers)
+                            result = json.load(body)
+                    else:
+                        result = json.load(response)
+                    response_headers = dict(response.headers)
+                if page:
+                    page.observe(result, response_headers)
+                return result, response_headers
             except urllib.error.HTTPError as exc:
+                if exc.code == 304 and page and page.tag:
+                    exc.close()
+                    response_headers = dict(exc.headers or {})
+                    if page.confirmed(response_headers):
+                        if page.has_next and not any(k.lower() == "link" for k in response_headers):
+                            response_headers["Link"] = '<next>; rel="next"'
+                        return page.data, response_headers
+                    if attempt < 3:
+                        page = None
+                        continue
                 if exc.code in (403, 429):
                     exc.close()
                     self._rate_limited(exc, attempt)
@@ -843,8 +863,14 @@ def refresh_inflight(api, rows, window_start, cutoff):
 
 
 def collect(hours=72, as_of=None):
+    from .rest_cache import RestCache
+    root = os.environ.get("TRITON_REST_CACHE")
+    cache = RestCache(root) if root and as_of is None else None
     with closing(HTTPSGetSession("api.github.com", timeout=45)) as session:
-        return _collect(GitHub(session=session), hours, as_of)
+        payload = _collect(GitHub(session=session, cache=cache), hours, as_of)
+    if cache is not None:
+        cache.commit()
+    return payload
 
 
 def _collect(api, hours, as_of):

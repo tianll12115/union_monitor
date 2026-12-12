@@ -223,7 +223,7 @@ class CollectionTests(unittest.TestCase):
         from threading import Barrier, Event, Lock
         from unittest.mock import patch
 
-        from monitor.adapters.gitcode_actions import _read_records
+        from source_workers import ordered_reads
 
         started = []
         lock = Lock()
@@ -246,9 +246,9 @@ class CollectionTests(unittest.TestCase):
                 release.set()
                 yield future
 
-        with patch("monitor.adapters.gitcode_actions.as_completed", observe_failure):
+        with patch("source_workers.as_completed", observe_failure):
             with self.assertRaises(ValueError) as caught:
-                _read_records(read, list(range(9)), workers=4)
+                ordered_reads(read, list(range(9)), workers=4)
         self.assertIs(caught.exception, failure)
         self.assertEqual(sorted(started), [0, 1, 2, 3])
 

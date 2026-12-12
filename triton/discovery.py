@@ -3,6 +3,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
+from source_workers import ordered_reads
+
 
 def _interval_pages(api, path):
     """Use actual pages/Link, never equality with an approximate total_count."""
@@ -76,15 +78,12 @@ def _day_intervals(start, end):
 
 
 def _daily_runs(api, start, end, event, parallelism):
-    intervals = _day_intervals(start, end)
+    intervals = list(_day_intervals(start, end))
 
     def read(bounds):
         return interval_runs(api, *bounds, event)
 
-    if parallelism <= 1:
-        return [row for part in map(read, intervals) for row in part]
-    with ThreadPoolExecutor(max_workers=parallelism) as pool:
-        return [row for part in pool.map(read, intervals) for row in part]
+    return [row for part in ordered_reads(read, intervals, parallelism) for row in part]
 
 
 def full_history_runs(api, start, end, rerun_lookback=None, *, parallelism=1):

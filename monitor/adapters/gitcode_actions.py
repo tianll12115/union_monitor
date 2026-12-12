@@ -2,10 +2,10 @@
 
 from bisect import bisect_left
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from fnmatch import fnmatchcase
-from threading import Lock
 from urllib.parse import urlencode
+
+from source_workers import ordered_reads
 
 
 def summarize(created_ms, runs, required_workflows):
@@ -234,43 +234,6 @@ def _complete_pr_projection(pr):
     )
 
 
-def _read_records(read_record, ordered, workers):
-    if workers <= 1 or len(ordered) <= 1:
-        return list(map(read_record, ordered))
-
-    records = [None] * len(ordered)
-    remaining = iter(enumerate(ordered))
-    lock = Lock()
-    stopped = False
-
-    def observe():
-        nonlocal stopped
-        while True:
-            with lock:
-                task = None if stopped else next(remaining, None)
-            if task is None:
-                return
-            index, item = task
-            try:
-                records[index] = read_record(item)
-            except Exception:
-                with lock:
-                    stopped = True
-                raise
-
-    # Workers refill independently, without leaving queued PRs after a failure.
-    # All reads still use the same Client and its aggregate rate limit.
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        try:
-            completions = as_completed(pool.submit(observe) for _ in range(min(workers, len(ordered))))
-            for future in completions:
-                future.result()
-        finally:
-            with lock:
-                stopped = True
-    return records
-
-
 def collect_repository(client, repository, config, start, cutoff, *, workers=1):
     """Read the PR cohort independently from the Actions run population."""
     from metrics import ms
@@ -361,7 +324,7 @@ def collect_repository(client, repository, config, start, cutoff, *, workers=1):
             "feedback": feedback, "runs": normalized,
         }
 
-    records = _read_records(read_record, sorted(selected.items()), workers)
+    records = ordered_reads(read_record, sorted(selected.items()), workers)
 
     return {
         "meta": {
@@ -412,20 +375,24 @@ def collect(project, context, work_dir, *, runner=None, now=None):
     from . import collect_repositories
 
     window = context.window_for(project)
+    session = None
     if runner is None:
         from os import environ
         from tempfile import TemporaryDirectory
         from collect import Client
+        from source_http import HTTPSGetSession
         from . import _default_now
 
         root = Path(__file__).resolve().parents[2]
         configs = json.loads((root / "ubs_actions_gates.json").read_text("utf-8"))
+        session = HTTPSGetSession("api.gitcode.com", timeout=40, interval=0.1)
 
         def runner(repository, _project, _context):
             slug = repository["repository_id"].split(":", 1)[1]
             with TemporaryDirectory(prefix="ubs-actions-") as raw:
                 snapshot = collect_repository(
-                    Client(Path(raw), refresh=True, gitcode_token=environ.get("GITCODE_TOKEN")),
+                    Client(Path(raw), refresh=True, gitcode_token=environ.get("GITCODE_TOKEN"),
+                           gitcode_session=session),
                     slug, dict(configs[slug], target_branches=repository["target_branches"]),
                     window["start_at"], window["end_at"], workers=4,
                 )
@@ -447,4 +414,8 @@ def collect(project, context, work_dir, *, runner=None, now=None):
                   for key, value in expected.items() if meta.get(key) != value]
         return {"passed": not errors, "errors": errors}
 
-    return collect_repositories(project, context, work_dir, runner=runner, validator=validate, now=now)
+    try:
+        return collect_repositories(project, context, work_dir, runner=runner, validator=validate, now=now)
+    finally:
+        if session is not None:
+            session.close()

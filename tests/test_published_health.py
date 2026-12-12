@@ -92,7 +92,7 @@ class PublishedHealthTests(unittest.TestCase):
             with self.subTest(kwargs=kwargs):
                 self.assertFalse(self.inspect(**kwargs)["success"])
 
-    def inspect_actions(self, cutoff, **overrides):
+    def inspect_actions(self, cutoff, *, triton=None, now="2026-12-08T20:00:00+08:00", **overrides):
         from triton.quality import fingerprint
         from triton.verify_deployment import sha256_bytes
         from validate_bundle import recompute_fingerprint
@@ -104,7 +104,8 @@ class PublishedHealthTests(unittest.TestCase):
         index = {"actions_snapshot": True, "repositories": [
             {"name": "ubs-engine", "repository": "openeuler/ubs-engine", "status": "pending"},
         ]}
-        triton = {"collected_at": "2026-12-08T10:15:00Z"}
+        if triton is None:
+            triton = {"collected_at": "2026-12-08T10:15:00Z"}
 
         def as_bytes(data):
             return json.dumps(data).encode("utf-8")
@@ -121,9 +122,63 @@ class PublishedHealthTests(unittest.TestCase):
             return files[url.rsplit("/", 1)[-1]]
 
         with patch("scripts.published_health.verify_deployment.fetch", side_effect=fetch) as source:
-            report = inspect_site("https://example.test/monitor", clock("2026-12-08T20:00:00+08:00"))
+            report = inspect_site("https://example.test/monitor", clock(now))
         self.assertCountEqual([call.args[0].rsplit("/", 1)[-1] for call in source.call_args_list], files)
         return report
+
+    def test_triton_late_observation_cannot_extend_discovery_past_the_slot(self):
+        # Production run 48185981174 started before 08:00 and finished after it.
+        triton = {"window_start": "2026-12-05T23:25:01Z", "window_end": "2026-12-08T23:25:01Z",
+                  "collected_at": "2026-12-09T00:03:24Z"}
+        def inspect(now):
+            return self.inspect_actions("2026-12-08T08:21:00Z", triton=triton, now=now)
+
+        self.assertTrue(inspect("2026-12-09T09:44:59+08:00")["success"])
+        report = inspect("2026-12-09T09:45:00+08:00")
+        self.assertFalse(report["success"])
+        self.assertEqual(report["timestamps"]["triton"], triton["window_end"])
+        self.assertEqual(report["triton_collected_at"], triton["collected_at"])
+        self.assertEqual(report["triton_freshness_basis"], "window_end")
+        self.assertIn("overdue planned slot 2026-12-09T08:00:00+08:00", report["problems"][0])
+        triton["window_end"] = "2026-12-09T08:00:00+08:00"
+        self.assertTrue(inspect("2026-12-09T09:45:00+08:00")["success"])
+
+    def test_triton_inconsistent_clocks_cannot_pass_or_fall_back_to_observation(self):
+        base = {"window_start": "2026-12-05T10:00:00Z", "window_end": "2026-12-08T10:00:00Z",
+                "collected_at": "2026-12-08T10:15:00Z"}
+        for changes in ({"window_end": None}, {"window_end": "2026-12-08T10:00:00"},
+                        {"window_end": "2026-12-08T10:15:01Z"}, {"window_start": base["window_end"]},
+                        {"collected_at": "2026-12-08T12:05:01Z"}, {"collected_at": "invalid"},
+                        {"collected_at": None}, {"collected_at": "2026-12-08T10:15:00"},
+                        {"window_end": "2026-12-08T13:00:00Z", "collected_at": "2026-12-08T13:00:01Z"}):
+            with self.subTest(changes=changes):
+                report = self.inspect_actions("2026-12-08T08:21:00Z", triton={**base, **changes})
+                self.assertFalse(report["success"])
+                self.assertIn("triton:", report["problems"][0])
+        del base["window_end"]
+        self.assertFalse(self.inspect_actions("2026-12-08T08:21:00Z", triton=base)["success"])
+        for key, value in (("discovery", {}), ("e2e_metric_version", 2)):
+            triton = {key: value, "collected_at": base["collected_at"]}
+            self.assertFalse(self.inspect_actions("2026-12-08T08:21:00Z", triton=triton)["success"])
+
+    def test_legacy_triton_without_window_labels_the_observation_only_check(self):
+        import tempfile
+        from scripts.published_health import main
+
+        report = self.inspect_actions("2026-12-08T08:21:00Z")
+        self.assertTrue(report["success"])
+        self.assertEqual(report["triton_freshness_basis"], "legacy_observation_only")
+        self.assertEqual(report["timestamps"]["triton"], report["triton_collected_at"])
+        self.assertFalse(self.inspect_actions("2026-12-08T08:21:00Z",
+                                              triton={"collected_at": "2026-12-08T03:59:00Z"})["success"])
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp, "health.json")
+            with patch("sys.argv", ["published_health", "--output", str(target)]), patch.dict(
+                    "os.environ", {"GITHUB_STEP_SUMMARY": ""}), patch(
+                    "scripts.published_health.inspect_site", return_value=report), patch("builtins.print") as output:
+                self.assertEqual(main(), 0)
+            self.assertIn("Only observation time was checked", output.call_args.args[0])
+            self.assertEqual(json.loads(target.read_text("utf-8")), report)
 
     def test_actions_freshness_uses_cutoff_without_legacy_index_metadata(self):
         cutoff = "2026-12-08T08:21:00Z"

@@ -64,7 +64,10 @@
 
   const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
   const dateFormatter = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
-  const fmtDate = stamp => dateFormatter.format(new Date(stamp));
+  const fmtDate = stamp => {
+    const date = new Date(stamp);
+    return stamp == null || !Number.isFinite(+date) ? '未知' : dateFormatter.format(date);
+  };
   /* TS28-001 AC1 / section 4.2: source times keep the date and seconds in
      Shanghai time; a >24h or cross-day span is never shortened. */
   const timestampFormatter = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
@@ -85,6 +88,7 @@
   const fillFor = status => statusFill[status] || statusFill.unknown;
 
   let active = null;
+  let stopFreshness = null;
   let mounted = null;
   let savedState = null;
   let detailBatchId = null;
@@ -98,6 +102,8 @@
   const toList = value => (Array.isArray(value) ? value : (value ? [value] : []));
 
   function deactivate() {
+    stopFreshness?.();
+    stopFreshness = null;
     if (active) {
       savedState = active.state();
       active.destroy();
@@ -139,6 +145,8 @@
       if (fm && active) fm.textContent = active.footerText();
       return;
     }
+    stopFreshness?.();
+    stopFreshness = null;
     const prevState = routeChanged ? null : (active ? active.state() : savedState);
     if (active) { active.destroy(); active = null; }
     mounted = null;
@@ -159,9 +167,31 @@
     }
     if (!batches.length) {
       mountEmptyZero(payload, container);
-      return;
+    } else {
+      mount(payload, container, domainStart, domainEnd, prevState, routeChanged);
     }
-    mount(payload, container, domainStart, domainEnd, prevState, routeChanged);
+    stopFreshness = watchFreshness(payload, container.querySelector('[data-role="freshness"]'));
+  }
+
+  /* Every four hours in Shanghai with a 90-minute grace. Finishing observation
+     after a slot cannot extend the earlier discovery cutoff to that slot. */
+  function watchFreshness(payload, element) {
+    const stamp = value => typeof value === 'string' && /(?:Z|[+-]\d\d:?\d\d)$/.test(value)
+      ? Date.parse(value) : NaN;
+    const cutoff = stamp(payload.window_end);
+    const observed = stamp(payload.collected_at);
+    function updateFreshness() {
+      const now = Date.now();
+      const invalid = !Number.isFinite(cutoff) || !Number.isFinite(observed)
+        || observed < cutoff || observed > now + 5 * 60000;
+      const result = core.freshnessSlots(now, payload.window_end);
+      element.hidden = !invalid && !result.stale;
+      element.textContent = invalid ? '采集时间异常，无法确认数据是否最新。'
+        : result.stale ? '数据更新已延迟：当前展示最后一次成功采集结果，请检查 GitHub Actions。' : '';
+    }
+    updateFreshness();
+    const freshTimer = setInterval(updateFreshness, 60000);
+    return () => { clearInterval(freshTimer); };
   }
 
   /* TA-010-AC2: a legal zero keeps the source/window/collection context and a
@@ -170,7 +200,8 @@
     const win = (Number.isFinite(+new Date(payload.window_start)) && Number.isFinite(+new Date(payload.window_end)))
       ? `${fmtDate(payload.window_start)} — ${fmtDate(payload.window_end)}（上海时间）` : '—';
     const collected = payload.collected_at ? fmtDate(payload.collected_at) : '—';
-    container.innerHTML = `<section class="panel">
+    container.innerHTML = `<div class="notice" data-role="freshness" role="status" hidden></div>
+    <section class="panel">
       <div class="panel-head"><div><h2>Triton-Ascend 门禁效率 <span class="count">0</span></h2><p data-role="boundary">合法零数据：统计窗口 ${win} · 采集完成 ${collected} · 来源 ${esc(payload.repo || 'triton-lang/triton-ascend')}。不是解析失败，也不是请求失败。</p></div></div>
       <div class="empty" data-role="tritonEmpty" data-state="empty">合法零数据：统计窗口内没有可展示的批次，但来源、窗口与采集时间仍可核对。</div>
       <div class="panel-foot"><button type="button" class="button" data-role="exportBatches"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>导出零行 CSV</button><span data-role="exportNote"></span></div>
@@ -290,7 +321,6 @@
     const navSvg = el('[data-role="navigator"]');
     const navOverview = el('[data-role="navigatorOverview"]');
     const tip = el('[data-role="tip"]');
-    const freshnessEl = el('[data-role="freshness"]');
     const branchOptionsEl = el('[data-role="branchOptions"]');
     const branchSummaryEl = el('[data-role="branchSummary"]');
     const statusPillsEl = el('[data-role="statusPills"]');
@@ -1262,13 +1292,6 @@
       else searchInput.focus();
     }
 
-    /* ---- 新鲜度：生产北京时间 8/12/16/18/20 槽位 + 90 分钟宽限 ---- */
-    function updateFreshness() {
-      const result = core.freshnessSlots(Date.now(), D.collected_at);
-      freshnessEl.hidden = !result.stale;
-      freshnessEl.textContent = result.stale ? '数据更新已延迟：当前展示最后一次成功采集结果，请检查 GitHub Actions。' : '';
-    }
-
     /* ---- 导出批次 CSV：G × 列表搜索后的完整唯一批次集合（字段与 triton-batches.csv 同集 16 项） ---- */
     async function exportBatches() {
       if (!root.Metrics || typeof root.Metrics.saveCsv !== 'function') return;
@@ -1416,8 +1439,6 @@
     window.addEventListener('resize', onResize);
 
     /* ---- 初始化 ---- */
-    updateFreshness();
-    const freshTimer = setInterval(updateFreshness, 60000);
     renderBranchOptions();
     updateGlobal();
 
@@ -1440,7 +1461,6 @@
         navDrag = null;
         navSvg.onpointerdown = navSvg.onpointermove = navSvg.onpointerup = navSvg.onpointercancel = navSvg.onlostpointercapture = navSvg.onkeydown = null;
         attentionEl.onclick = null;
-        clearInterval(freshTimer);
         clearTimeout(tipTimer);
         window.removeEventListener('resize', onResize);
         document.removeEventListener('click', onDocClick);

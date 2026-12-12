@@ -274,6 +274,48 @@ test('a pending shard does not block another repository and aggregate export req
   expect(requests).toEqual(['engine','omni','full']);
 });
 
+test('a failed aggregate export does not flag a healthy Actions shard and can be retried', async ({page}) => {
+  const source = shardedSnapshot('a');
+  let full = 0;
+  await serve(page, {index: () => shardedIndex(source), details: () => ++full === 1 ? shardedSnapshot('b') : source});
+  await page.route('**/data/repos/actions/ubs-engine.json', route => route.fulfill({json: shard(source, repoId)}));
+  await page.goto('./#projects/ubs/overview');
+  await expect(page.locator('#repositoryCoverage')).toContainText('4 个 PR');
+  await page.locator('#exportRepositories').click();
+  await expect(page.locator('.export-notice')).toContainText('完整仓库快照不可用');
+  await page.locator('#repositoryRows a', {hasText:'ubs-engine'}).click();
+  await expect(page.locator('#prRows')).toContainText('PR title a42');
+  await expect(page.locator('#loading')).toBeHidden();
+  await page.locator('#backRepositories').click();
+  const download = page.waitForEvent('download', file => file.suggestedFilename() === 'repositories-summary.export.json');
+  await page.locator('#exportRepositories').click();
+  const evidence = JSON.parse(readFileSync(await (await download).path(), 'utf8'));
+  expect(evidence.snapshot_id).toBe(source.snapshot_id);
+  expect(full).toBe(2);
+});
+
+test('a failed manual index refresh preserves access to unvisited matching shards and aggregate export', async ({page}) => {
+  const source = shardedSnapshot('a');
+  let invalid = false;
+  await serve(page, {index: () => invalid ? {} : shardedIndex(source), details: () => source});
+  await page.route('**/data/repos/actions/OmniStateStore.json', route => route.fulfill({json: shard(source, otherId)}));
+  await page.goto('./#projects/ubs/overview');
+  await expect(page.locator('#repositoryCoverage')).toContainText('4 个 PR');
+  invalid = true;
+  await page.locator('#reload').click();
+  await expect(page.locator('#refreshStatus')).toContainText('刷新遇到问题');
+  await page.locator('#repositoryRows a', {hasText:'OmniStateStore'}).click();
+  await expect(page.locator('#prRows')).toContainText('Omni title 42');
+  await expect(page.locator('#loading')).toContainText('数据未更新');
+  await page.locator('#backRepositories').click();
+  const download = page.waitForEvent('download', file => file.suggestedFilename() === 'repositories-summary.export.json');
+  await page.locator('#exportRepositories').click();
+  const evidence = JSON.parse(readFileSync(await (await download).path(), 'utf8'));
+  expect(evidence.snapshot_id).toBe(source.snapshot_id);
+  await expect(page.locator('#loading')).toContainText('数据未更新');
+  await expect(page.locator('#loading')).toBeVisible();
+});
+
 for (const status of ['missing','wrong version']) {
   test(`a ${status} Actions shard falls back to the verified monolith`, async ({ page }) => {
     const source = shardedSnapshot('a'), tritonGate = barrier();

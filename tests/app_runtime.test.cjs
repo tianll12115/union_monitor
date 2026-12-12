@@ -177,6 +177,62 @@ test('a failed reread preserves the current valid snapshot and states that it is
   assert.match(app.element('loading').textContent, /重新加载快照失败.*数据未更新/);
 });
 
+function shardedApp() {
+  const repository = 'openeuler/ubs-engine', identity = 'gitcode:' + repository;
+  const start = '2026-12-01T00:00:00Z', end = '2026-12-10T00:00:00Z';
+  const data = {
+    project_id: 'ubs', collector: 'gitcode-actions-v1', snapshot_id: 'a'.repeat(64),
+    window: {start_at: start, end_at: end}, collected_at: end, errors: [],
+    repositories: {[identity]: {meta: {repository, profile: 'ubs-actions-first-feedback-v1',
+      start_ms: Date.parse(start), end_ms: Date.parse(end), expected_prs: 0, collected_prs: 0}, prs: []}},
+  };
+  const index = {
+    actions_snapshot: true, actions_overview: data,
+    actions_shards: {[identity]: 'repos/actions/ubs-engine.json'},
+    repositories: [{name: 'ubs-engine', repository, status: 'pending'}],
+  };
+  const responses = {
+    'data/repositories.json': index, 'data/repos/actions/ubs-engine.json': data, 'data/ubs-actions.json': data,
+    'data/triton.json': require('./fixtures/minimal/triton.json'),
+  };
+  const app = createApp({fetch: async url => ({ok: true, json: async () => responses[url]})});
+  app.context.window.UBSActions = require('../web/ubs-actions.js');
+  return {app, data, responses};
+}
+
+test('a failed aggregate read leaves valid shards accessible and can be retried', async () => {
+  const {app, data, responses} = shardedApp();
+  responses['data/ubs-actions.json'] = {...data, snapshot_id: 'b'.repeat(64)};
+  await app.run('load()');
+  assert.equal(await app.run('requestUBSDetails()'), false);
+  assert.equal(await app.run("requestUBSDetails('ubs-engine')"), true);
+  assert.equal(app.run('ubsIndexError'), null);
+  assert.equal(app.run('ubsStatus'), 'ok');
+  assert.equal(app.run("ubsRepositoryDetails.get('ubs-engine').meta.snapshot_id"), data.snapshot_id);
+  responses['data/ubs-actions.json'] = data;
+  assert.equal(await app.run('requestUBSDetails()'), true);
+  assert.equal(app.run('ubsOverviewOnly'), false);
+});
+
+test('a failed refresh rebinds detail reads to the retained index and rejects mixed generations', async () => {
+  const {app, data, responses} = shardedApp();
+  await app.run('load()');
+  const request = app.run('requestUBSDetails');
+  responses['data/repositories.json'] = {};
+  responses['data/ubs-actions.json'] = responses['data/repos/actions/ubs-engine.json'] =
+    {...data, snapshot_id: 'b'.repeat(64)};
+  await app.run('load(true)');
+  assert.notEqual(app.run('requestUBSDetails'), request);
+  assert.equal(await app.run("requestUBSDetails('ubs-engine')"), false);
+  assert.equal(app.run('ubsRepositoryDetails.size'), 0);
+  assert.equal(app.run('repositoryIndex.snapshot_id'), data.snapshot_id);
+  responses['data/ubs-actions.json'] = data;
+  assert.equal(await app.run('requestUBSDetails()'), true);
+  assert.equal(app.run('ubsStatus'), 'failed', 'reading old evidence cannot mark the new index as fresh');
+  assert.match(app.element('loading').textContent, /重新加载快照失败.*数据未更新/);
+  assert.equal(app.element('loading').hidden, false);
+});
+
 test('EC-009: the retired workbench route collapses to the UBS overview', () => {
   const app = createApp();
   app.run("navigate('#workbench')");

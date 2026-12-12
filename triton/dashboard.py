@@ -16,11 +16,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import defaultdict
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
 
+from source_http import HTTPSGetSession
+from source_workers import ordered_reads
 from .quality import CSV_FIELDS
 
 REPO = "triton-lang/triton-ascend"
@@ -465,43 +468,81 @@ def build_batches(runs, as_of, window_start=None):
 
 
 class GitHub:
-    def __init__(self):
+    def __init__(self, *, session=None):
+        self.session = session
+        self._blocked_reason = None
         self.token = os.getenv("GH_TOKEN") or os.getenv("GITHUB_TOKEN")
         self.calls = 0
         self._request_lock = Lock()
         self._next_request = 0
 
     def _reserve_request(self):
+        while True:
+            with self._request_lock:
+                if self._blocked_reason:
+                    raise RuntimeError(self._blocked_reason)
+                now = time.monotonic()
+                wait = self._next_request - now
+                if wait <= 0:
+                    self._next_request = now + REQUEST_INTERVAL
+                    self.calls += 1
+                    return
+            time.sleep(wait)
+
+    def _rate_limited(self, error, attempt):
+        # A retry deadline or exhausted quota applies to the whole collection.
+        # Already submitted job lookups must not continue hitting the endpoint.
+        headers = {key.lower(): value for key, value in (error.headers or {}).items()}
+        remaining = headers.get("x-ratelimit-remaining")
+        retry = headers.get("retry-after")
+        if error.code == 403 and remaining != "0" and retry is None:
+            with self._request_lock:
+                self._blocked_reason = "GitHub API 拒绝访问，请核实访问权限或限流状态。"
+            raise RuntimeError(self._blocked_reason) from None
+        try:
+            delay = max(1, int(retry)) if retry is not None else 0
+            if remaining == "0":
+                reset = int(headers.get("x-ratelimit-reset", ""))
+                delay = max(delay, reset - int(time.time()) + 2, 1)
+        except (TypeError, ValueError):
+            delay = None  # No reliable deadline. Stop this run.
+        if delay == 0:
+            delay = 60 * 2 ** attempt
         with self._request_lock:
-            wait = self._next_request - time.monotonic()
-            if wait > 0:
-                time.sleep(wait)
-            self._next_request = time.monotonic() + REQUEST_INTERVAL
-            self.calls += 1
+            if delay is not None and delay <= 60 and attempt < 3:
+                self._next_request = max(self._next_request, time.monotonic() + delay)
+                return
+            self._blocked_reason = "GitHub API 配额不足，本轮停止请求。"
+        raise RuntimeError(self._blocked_reason) from None
 
     def get(self, url, payload=None):
         target = url if url.startswith("https://") else API + url
         headers = {"Accept":"application/vnd.github+json", "User-Agent":"triton-gate-e2e-dashboard", "X-GitHub-Api-Version":"2022-11-28"}
         headers["Accept-Encoding"] = "gzip"
-        if self.token: headers["Authorization"] = "Bearer " + self.token
         data = json.dumps(payload).encode() if payload is not None else None
         if data is not None: headers["Content-Type"] = "application/json"
         for attempt in range(4):
+            request = urllib.request.Request(target, data=data, headers=headers)
+            if request.host != "api.github.com" or request.type != "https":
+                raise RuntimeError("Unexpected GitHub API origin")
+            if self.token:
+                request.add_unredirected_header("Authorization", "Bearer " + self.token)
             try:
                 self._reserve_request()
-                with urllib.request.urlopen(urllib.request.Request(target, data=data, headers=headers), timeout=45) as response:
+                stream = (self.session.open(request) if self.session is not None and data is None
+                          else urllib.request.urlopen(request, timeout=45))
+                with stream as response:
                     if response.headers.get("Content-Encoding", "").lower() == "gzip":
                         with gzip.GzipFile(fileobj=response) as body:
                             return json.load(body), dict(response.headers)
                     return json.load(response), dict(response.headers)
             except urllib.error.HTTPError as exc:
                 if exc.code in (403, 429):
-                    reset = int(exc.headers.get("X-RateLimit-Reset", "0"))
-                    wait = reset - int(time.time()) + 2
-                    if 0 < wait <= 60 and attempt < 3:
-                        time.sleep(wait); continue
-                    raise RuntimeError("GitHub API 配额不足。请设置 GH_TOKEN 后重新运行。") from None
+                    exc.close()
+                    self._rate_limited(exc, attempt)
+                    continue
                 if exc.code >= 500 and attempt < 3:
+                    exc.close()
                     time.sleep(2 ** attempt); continue
                 raise
             except (urllib.error.URLError, OSError) as exc:
@@ -675,6 +716,8 @@ def _load_previous_unresolved(evidence):
     """Load runs a previous round left unresolved, if any persisted (ADR-004)."""
     runs_file = evidence / "enriched-runs.json"
     if not runs_file.exists():
+        runs_file = evidence / "previous-unresolved.json"
+    if not runs_file.exists():
         return []
     try:
         previous = json.loads(runs_file.read_text(encoding="utf-8"))
@@ -781,8 +824,7 @@ def refresh_inflight(api, rows, window_start, cutoff):
             return row, None
         return row, metadata
 
-    with ThreadPoolExecutor(max_workers=REST_WORKERS) as pool:
-        results = list(pool.map(refresh, target))
+    results = ordered_reads(refresh, target, REST_WORKERS)
     refreshed = 0
     for row, metadata in results:
         if metadata is None:
@@ -801,7 +843,12 @@ def refresh_inflight(api, rows, window_start, cutoff):
 
 
 def collect(hours=72, as_of=None):
-    api=GitHub(); end=dt(as_of) if as_of else datetime.now(UTC).replace(microsecond=0); start=end-timedelta(hours=hours)
+    with closing(HTTPSGetSession("api.github.com", timeout=45)) as session:
+        return _collect(GitHub(session=session), hours, as_of)
+
+
+def _collect(api, hours, as_of):
+    end=dt(as_of) if as_of else datetime.now(UTC).replace(microsecond=0); start=end-timedelta(hours=hours)
     fetch_end=end
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     # Partition the retained creation history below source query caps. The

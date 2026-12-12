@@ -5,7 +5,7 @@ let snapshot,filtered=[],batchList=[],page=1,view='ubs',detailPR=null,detailRepo
 let migrationNotice=null;
 
 const reloadGate=Metrics.createReloadGate();
-let ubsOverviewOnly=false, requestUBSDetails=null;
+let ubsOverviewOnly=false, requestUBSDetails=null, ubsShardIndex=null;
 let ubsRepositoryDetails=new Map(), ubsRepositoryErrors=new Map();
 function num(n,d=2){return Units.number(n,d);}
 const date=Units.shanghaiDate;
@@ -321,7 +321,7 @@ function applyRoute(route){
   $('loading').hidden=!ubs||(cross?!!repositoryIndex:!!snapshot);
   if(ubs&&ubsIndexError){
     $('loading').hidden=false;
-    $('loading').textContent=ubsOverviewOnly
+    $('loading').textContent=ubsOverviewOnly&&!ubsShardIndex
       ? '无法读取仓库明细：'+ubsIndexError+'。总览仍可查看，请重新加载快照。'
       : repositoryIndex
       ? '重新加载快照失败：'+ubsIndexError+'。当前仍显示 '+freshnessText()+' 采集的快照，数据未更新。'
@@ -359,7 +359,7 @@ async function exportRepositories(){
   const ready=await request?.();
   button.disabled=false;
   if(!ready||view!=='ubs'||requestUBSDetails!==request){
-   if(notice.isConnected)notice.textContent='完整仓库快照不可用，请重新加载后导出。';
+   if(notice.isConnected)notice.textContent='完整仓库快照不可用，请重试或重新加载后导出。';
    return;
   }
  }
@@ -424,16 +424,18 @@ function renderRefreshedRoute(){
   if($('detail').open)refreshPending=true;
   else navigate(location.hash);
 }
-function adoptUBS({index,snapshots},{overview=false,refresh=true,details=new Map()}={}){
+function adoptUBS({index,snapshots},{overview=false,refresh=true,details=new Map(),shardIndex=null}={}){
  repositoryIndex=index;
  repositorySnapshots=snapshots;
  ubsOverviewOnly=overview;
+ ubsShardIndex=shardIndex;
  ubsRepositoryDetails=details;
  ubsRepositoryErrors=new Map();
  if(!overview&&view==='ubs')snapshot=snapshots[currentRepository]||null;
- ubsStatus='ok';
+ // Reading details from a retained generation cannot clear an index refresh failure.
+ if(!ubsIndexError)ubsStatus='ok';
  $('repositorySelect').innerHTML=index.repositories.map(r=>`<option value="${esc(r.name)}">${esc(r.name)}</option>`).join('');
- $('loading').hidden=true;
+ if(!ubsIndexError)$('loading').hidden=true;
  updateFreshness();
  if(refresh&&view!=='triton')renderRefreshedRoute();
 }
@@ -454,7 +456,10 @@ function actionsDetailSource(index,overview,cache,gen){
  const paths=new Map(index.repositories.map(entry=>[entry.name,actions.shardPath?.(index,entry)]));
  const sharded=[...paths.values()].some(Boolean);
  let full;
- const readFull=()=>full??=readUBSActions(index,overview,cache).then(result=>({result,full:true}));
+ const readFull=()=>full??=readUBSActions(index,overview,cache).then(result=>({result,full:true})).catch(error=>{
+  full=undefined;
+  throw error;
+ });
  async function read(name){
   const path=paths.get(name);
   if(path){
@@ -489,7 +494,9 @@ function installActionsDetails(source,gen){
     return true;
    }).catch(error=>{
     if(!reloadGate.isCurrent(gen))return false;
-    if(!name)failUBS(error);
+    // An aggregate export can retry independently of healthy repository shards.
+    if(!name&&source.sharded)requests.delete(name);
+    else if(!name)failUBS(error);
     else{
      ubsRepositoryErrors.set(name,error.message);
      if(view==='ubs-repo'&&currentRepository===name)renderRefreshedRoute();
@@ -533,7 +540,7 @@ async function load(manual=false){
       }
       const request=installActionsDetails(source,gen);
       requestUBSDetails=request;
-      adoptUBS(window.UBSActions.project(overview),{overview:true,details:knownDetails});
+      adoptUBS(window.UBSActions.project(overview),{overview:true,details:knownDetails,shardIndex:source.sharded?index:null});
       if(view==='ubs-repo')await request(currentRepository);
       else if(!source.sharded)tritonTask.then(()=>{
        // Old Actions publications without shards still warm detail after first paint.
@@ -549,7 +556,15 @@ async function load(manual=false){
    if(!reloadGate.isCurrent(gen))return;
    adoptUBS({index,snapshots});
  }catch(e){
-  if(reloadGate.isCurrent(gen))failUBS(e);
+  if(!reloadGate.isCurrent(gen))return;
+  if(ubsShardIndex){
+   // Rebind the previous validated index to fresh requests. Old in-flight
+   // reads remain invalid and new responses must match the retained overview.
+   const source=actionsDetailSource(ubsShardIndex,ubsShardIndex.actions_overview,cache,gen);
+   requestUBSDetails=installActionsDetails(source,gen);
+   ubsRepositoryErrors=new Map();
+  }
+  failUBS(e);
  }finally{
   if(manual)await Promise.all([tritonTask,shellTask]);
   if(manual&&reloadGate.isCurrent(gen)){

@@ -319,6 +319,44 @@ class DiscoveryIntegrityTests(unittest.TestCase):
         self.assertEqual(serial.discovery_evidence["enumerated_runs"], 5)
         self.assertEqual(serial.discovery_evidence["candidate_runs"], 3)
 
+    def test_early_failure_stops_new_daily_partitions_even_with_a_slow_first_day(self):
+        from threading import Barrier, Event, Lock
+        from triton.discovery import full_history_runs
+
+        start = dashboard.dt("2026-11-09T08:00:00Z")
+        cutoff = start + dashboard.timedelta(days=3)
+        lookback = dashboard.timedelta(days=90)
+        floor = start - lookback
+        lock, unblock = Lock(), Event()
+        ready = Barrier(2, timeout=5)
+        daily = []
+        failed = RuntimeError("upstream unavailable")
+
+        def get(path):
+            query = parse_qs(urlsplit(path).query)
+            lo, hi = map(dashboard.dt, query["created"][0].split(".."))
+            if (lo, hi) == (floor, cutoff):
+                return {"total_count": 1000}, {}
+            with lock:
+                daily.append(lo)
+            if lo == floor:
+                ready.wait()
+                # A queued third request would release the first worker too late.
+                unblock.wait(timeout=0.2)
+            elif lo.date() == (floor + dashboard.timedelta(days=1)).date():
+                ready.wait()
+                raise failed
+            else:
+                unblock.set()
+            return {"total_count": 0, "workflow_runs": []}, {}
+
+        api = SimpleNamespace(get=get)
+        with self.assertRaises(RuntimeError) as error:
+            full_history_runs(api, start, cutoff, lookback, parallelism=2)
+        self.assertIs(error.exception, failed)
+        self.assertEqual(len(daily), 2)
+        self.assertFalse(hasattr(api, "discovery_evidence"))
+
     def test_empty_and_sparse_horizons_only_page_the_full_range(self):
         from triton.discovery import full_history_runs
 

@@ -162,7 +162,7 @@ def _node_check(root):
 # ---- 源码契约：新鲜度与异常/空态表达的静态锁定 ----
 
 TRITON_VIEW_CONTRACTS = [
-    ('freshness_slots_call', 'core.freshnessSlots(Date.now(), D.collected_at)'),
+    ('freshness_slots_call', 'core.freshnessSlots(now, payload.window_end)'),
     ('freshness_notice_text',
      '数据更新已延迟：当前展示最后一次成功采集结果，请检查 GitHub Actions。'),
     ('freshness_notice_role',

@@ -77,6 +77,97 @@ class GitHubRetryTests(unittest.TestCase):
         def read(self):
             return b'{"ok": true}'
 
+    def test_collection_owns_a_scoped_session_and_closes_it_on_discovery_failure(self):
+        from unittest.mock import Mock
+
+        session = Mock()
+        with tempfile.TemporaryDirectory() as temp, patch.object(dashboard, "EVIDENCE", Path(temp)), \
+                patch("triton.dashboard.HTTPSGetSession", return_value=session) as create:
+            session.open.side_effect = RuntimeError("unavailable")
+            with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                collect(72, "2026-11-01T00:00:00Z")
+        create.assert_called_once_with("api.github.com", timeout=45)
+        session.close.assert_called_once_with()
+        self.assertEqual(session.open.call_args.args[0].host, "api.github.com")
+
+    def test_same_origin_session_preserves_gzip_and_keeps_graphql_and_auth_separate(self):
+        from unittest.mock import Mock
+
+        class Response(io.BytesIO):
+            headers = {"Content-Encoding": "gzip", "Link": '<next>; rel="next"'}
+
+        session = Mock()
+        session.open.return_value = Response(gzip.compress(b'{"ok": true}'))
+        api = GitHub(session=session)
+        api.token = "test-token"
+        with patch("triton.dashboard.urllib.request.urlopen", return_value=self._Response()) as fallback, \
+                patch("triton.dashboard.time.sleep"):
+            data, headers = api.get("/actions/runs")
+            self.assertTrue(data["ok"])
+            self.assertEqual(headers["Link"], '<next>; rel="next"')
+            fallback.assert_not_called()
+            self.assertTrue(api.get("https://api.github.com/graphql", {"query": "query {}"})[0]["ok"])
+            self.assertEqual(fallback.call_args.args[0].get_method(), "POST")
+            self.assertEqual(fallback.call_args.args[0].get_header("Authorization"), "Bearer test-token")
+            self.assertNotIn("Authorization", fallback.call_args.args[0].headers)
+            with self.assertRaisesRegex(RuntimeError, "origin"):
+                api.get("https://other.example/path")
+        self.assertEqual(session.open.call_count, 1)
+        self.assertEqual(fallback.call_count, 1)
+        self.assertEqual(api.calls, 2)
+
+    def test_exhausted_quota_prevents_any_new_worker_request(self):
+        from unittest.mock import Mock
+
+        session = Mock()
+        api = GitHub(session=session)
+        session.open.side_effect = urllib.error.HTTPError("https://api.github.com", 403, "limited",
+            {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1100"}, None)
+        with patch("triton.dashboard.time.time", return_value=1000):
+            for i in range(12):
+                with self.assertRaisesRegex(RuntimeError, "配额"):
+                    api.get(f"/actions/runs/{i}")
+        self.assertEqual(api.calls, 1)
+        self.assertEqual(session.open.call_count, 1)
+
+    def test_denied_requests_and_unusable_reset_deadlines_stop_all_peer_requests(self):
+        from unittest.mock import Mock
+
+        for headers in ({}, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "not-a-number"}):
+            with self.subTest(headers=headers):
+                session = Mock()
+                api = GitHub(session=session)
+                session.open.side_effect = urllib.error.HTTPError("https://api.github.com", 403, "denied", headers, None)
+                for path in ("/actions/runs/1", "/actions/runs/2"):
+                    with self.assertRaisesRegex(RuntimeError, "配额|拒绝访问"):
+                        api.get(path)
+                self.assertEqual(session.open.call_count, 1)
+
+    def test_short_rate_limit_waits_are_shared_and_reset_deadline_is_respected(self):
+        from unittest.mock import Mock
+
+        for headers, expected in (({"Retry-After": "4"}, 4),
+                                  ({"Retry-After": "2", "X-RateLimit-Remaining": "0",
+                                    "X-RateLimit-Reset": "1008"}, 10),
+                                  ({}, 60)):
+            with self.subTest(headers=headers):
+                session = Mock()
+                api = GitHub(session=session)
+                session.open.side_effect = [
+                    urllib.error.HTTPError("https://api.github.com", 429, "limited", headers, None),
+                    self._Response(),
+                ]
+                clock = [1000.0]
+                def sleep(seconds):
+                    clock[0] += seconds
+
+                with patch("triton.dashboard.time.time", return_value=1000), \
+                        patch("triton.dashboard.time.monotonic", side_effect=lambda: clock[0]), \
+                        patch("triton.dashboard.time.sleep", side_effect=sleep):
+                    self.assertTrue(api.get("/actions/runs")[0]["ok"])
+                self.assertEqual(clock[0], 1000 + expected)
+                self.assertEqual(api.calls, 2)
+
     def test_transient_urlerror_is_retried_until_success(self):
         gh = GitHub()
         gh.token = None

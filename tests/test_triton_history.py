@@ -110,8 +110,24 @@ class DailyHistoryTests(unittest.TestCase):
             self.assertIsNone(anchor.lookup(dict(self.row, **change)))
         for job in (dict(self.job, run_id=3), dict(self.job, status="queued"), dict(self.job, run_attempt=3)):
             self.assertIsNone(self.baseline(job=job).lookup(self.row))
-        self.assertFalse(self.baseline(row=self.run_row(1, 49)).reusable)
+        self.assertFalse(self.baseline(row=self.run_row(1, 65)).reusable)
         self.assertFalse(self.baseline(row=dict(self.row, status="queued")).reusable)
+
+    def test_extended_window_rechecks_reruns_and_reconciles_after_expiry(self):
+        row = self.run_row(1, 64)
+        job = dict(self.job, created_at=row["created_at"], started_at=row["created_at"],
+                   completed_at=row["updated_at"])
+        anchor = self.baseline(row=row, job=job)
+        self.assertEqual(anchor.lookup(row), [job])
+        self.assertIsNone(anchor.lookup(dict(row, run_attempt=2)))
+        self.assertIsNone(anchor.lookup(dict(row, updated_at=dashboard.iso(self.end))))
+        api = Mock()
+        corrected = [dict(job, conclusion="failure")]
+        api.pages.return_value = corrected
+        audit = anchor.reconcile(api, [], 1)
+        api.pages.assert_called_once_with("/actions/runs/1/attempts/1/jobs", "jobs")
+        self.assertEqual(audit["changed_jobs"], {"1": corrected})
+        self.assertEqual(audit["outside_current_evidence"], [1])
 
     def test_late_reconciliation_captures_silent_change_or_explicit_deletion(self):
         anchor = self.baseline()

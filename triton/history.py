@@ -10,6 +10,8 @@ from zipfile import ZipFile
 
 from source_workers import ordered_reads
 
+REUSE_WINDOW = timedelta(hours=64)
+
 
 def _download(repo):
     # Use the workflow's read-only token for this repository, not the upstream PAT.
@@ -67,11 +69,11 @@ class History:
         self.reusable = {}
         self.reused = set()
         for row in meta["runs"]:
-            # Leave at least one full day before these rows leave the visible
-            # window. Older ones, reruns and incomplete observations stay live.
+            # Reserve two four-hour refresh intervals before rows leave the
+            # window. Daily reconciliation also reads expired reusable rows.
             if (row["run_attempt"] != 1 or row["status"] != "completed"
                     or not row.get("conclusion") or not row.get("updated_at")
-                    or dt(row["created_at"]) < self.cutoff - timedelta(hours=48)):
+                    or dt(row["created_at"]) < self.cutoff - REUSE_WINDOW):
                 continue
             run_id = row["id"]
             jobs = json.loads(archive.read(f"jobs/{run_id}-1.json"))

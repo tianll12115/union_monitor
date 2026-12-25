@@ -27,7 +27,7 @@
           const batches = pr.runs.map(run => {
             const url = runEvidence(pr.repository, run.id);
             const status = {passed: 'success', failed: 'failure', pending: 'running',
-              cancelled: 'incomplete'}[run.status] || 'incomplete';
+              cancelled: 'cancelled', skipped: 'skipped'}[run.outcome ?? run.status] || 'incomplete';
             const e2e = run.end_ms != null && run.start_ms != null && run.end_ms >= run.start_ms
               ? run.end_ms - run.start_ms : null;
             const children = run.jobs.map((job, ordinal) => {
@@ -38,7 +38,9 @@
               const group = /^build[-_]/.test(label) ? 'build'
                 : /^ut[-_ ]/.test(label) ? 'ut'
                 : /(^it[-_ ]|[-_ ]it$)/.test(label) ? 'it' : null;
-              return {kind, group, name, number: ordinal + 1, url: url + '#' + encodeURIComponent(job.id),
+              const displayStatus = {COMPLETED:'success', FAILED:'failure', CANCELED:'cancelled',
+                IGNORED:'skipped', SKIPPED:'skipped', PENDING:'running', RUNNING:'running'}[job.status] || 'incomplete';
+              return {kind, group, name, displayStatus, number: ordinal + 1, url: url + '#' + encodeURIComponent(job.id),
                 result: {COMPLETED: 'SUCCESS', FAILED: 'FAILURE'}[job.status] || job.status,
                 queue_ms: job.queue_ms, duration_ms: job.duration_ms,
                 total_ms: job.queue_ms == null || job.duration_ms == null ? null : job.queue_ms + job.duration_ms,
@@ -51,10 +53,10 @@
             const reasons = unresolved ? [run.status === 'unassociated' ? '运行版本未核实' : '必需检查未核实'] : [];
             issues.push(...reasons);
             return {run_id: run.id, number: run.number ?? run.id.slice(0, 8), url, status,
-              eligible: ['success','failure'].includes(status) && e2e != null,
+              eligible: ['passed','failed'].includes(run.status) && ['success','failure'].includes(status) && e2e != null,
               event_id: retest ? run.id : null, event_type: retest ? 'retest' : 'merge_request', sha: run.sha,
               start_ms: run.start_ms, end_ms: run.end_ms, e2e_ms: e2e, request_ms: null,
-              cancelled: (run.outcome ?? run.status) === 'cancelled', trigger: {url, start_ms: run.start_ms, end_ms: run.end_ms,
+              cancelled: status === 'cancelled', trigger: {url, displayStatus: status, start_ms: run.start_ms, end_ms: run.end_ms,
                 result: status === 'success' ? 'SUCCESS' : status === 'failure' ? 'FAILURE' : null},
               children, issues: reasons};
           });

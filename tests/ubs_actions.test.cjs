@@ -166,3 +166,21 @@ test('PR 1876 uses the longest decided gate, excluding a longer cancelled run', 
   assert.equal(row.batches[0].cancelled, true);
   assert.equal(row.batches[0].eligible, false);
 });
+
+test('count every Actions outcome once without promoting unverified revisions to feedback', () => {
+  const pr = make(26, 100, null);
+  const statuses = ['COMPLETED','FAILED','CANCELED','IGNORED','SKIPPED','PENDING','UNKNOWN'];
+  pr.runs = ['passed','failed','cancelled','pending','skipped','unverified'].map((outcome, i) => ({
+    id: 'gate-' + i, status: 'unassociated', outcome, start_ms: 110, end_ms: 130,
+    jobs: statuses.map(status => ({id: status, name: status, status})),
+  }));
+  const payload = {window: {}, repositories: {repo: {meta: {repository: pr.repository}, prs: [pr]}}};
+  const row = actions.project(payload).snapshots['ubs-engine'].prs[0];
+  const expected = ['success','failure','cancelled','running','skipped','incomplete'];
+  assert.deepEqual(row.batches.map(b => b.status), expected);
+  assert.deepEqual(row.batches.map(b => b.trigger.displayStatus), expected);
+  assert.deepEqual(row.batches[0].children.map(j => j.displayStatus),
+    ['success','failure','cancelled','skipped','skipped','running','incomplete']);
+  assert.ok(row.batches.every(b => !b.eligible && b.issues.includes('运行版本未核实')));
+  assert.equal(require('../web/core.js').prMetrics(row).e2e_ms, null);
+});

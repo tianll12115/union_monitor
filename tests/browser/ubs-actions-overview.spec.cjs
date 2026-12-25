@@ -377,3 +377,19 @@ test('mixed-version shard and monolith fail closed while another repository rema
   await expect(page.locator('#prRows')).toContainText('Omni title 42');
   await expect(page.locator('#loading')).toBeHidden();
 });
+
+test('Actions overview reconciles unresolved revisions and non-decisions with observed runs', async ({page}) => {
+  const data = snapshot();
+  const runs = data.repositories[repoId].prs[0].runs;
+  for (const outcome of ['passed','failed','cancelled','pending','skipped','unverified']) {
+    runs.push({...runs[0], id: outcome, status: 'unassociated', outcome, sha: null});
+  }
+  await serve(page, {index: () => indexFor(data), details: () => data});
+  await page.goto('./#projects/ubs/overview');
+  await expect(page.locator('#repositoryRows')).toContainText('8 次执行');
+  await expect(page.locator('#repositoryRows')).toContainText('2 / 2 / 1 / 1');
+  await expect(page.locator('#repositoryRows')).toContainText('跳过 1 · 未核实 1');
+  await expect(page.locator('#repositoryKpis')).toContainText('18.50');
+  await page.locator('#state').selectOption('merged');
+  await expect(page.locator('#repositoryRows')).toContainText('2 / 1 / 1 / 1');
+});

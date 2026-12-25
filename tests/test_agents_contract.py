@@ -2,6 +2,7 @@
 
 import unittest
 import json
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,6 +50,32 @@ class AgentsContractTests(unittest.TestCase):
     def test_pr_gate_must_run_the_full_ut_suite(self):
         self.assertIn("PR 门禁中的测试任务必须执行全量单元测试", self.agents)
         self.assertIn("不得通过裁剪测试子集", self.agents)
+
+    def test_dashboard_review_is_required_before_commit_and_recorded_in_pr(self):
+        checklist = "docs/dashboard-self-review.md"
+        for filename in ("AGENTS.md", "CONTRIBUTING.md"):
+            with self.subTest(filename=filename):
+                policy = (ROOT / filename).read_text(encoding="utf-8")
+                self.assertRegex(policy, rf"每次 `git commit` 前[^\n]*\({re.escape(checklist)}\)")
+        template = (ROOT / ".github/pull_request_template.md").read_text(encoding="utf-8")
+        self.assertIn("blob/main/" + checklist, template)
+        self.assertIn("自查记录", template)
+
+    def test_dashboard_review_preserves_invariants_and_regression_links(self):
+        path = ROOT / "docs/dashboard-self-review.md"
+        review = path.read_text(encoding="utf-8")
+        for rule in ("成功 + 失败 + 执行中 + 取消 + 跳过 + 未核实 = 观测执行数",
+                     "`outcome`", "`status`", "不能据此计算首次反馈", "`run_attempt`",
+                     "窗口截止时间", "采集完成时间"):
+            self.assertIn(rule, review)
+        links = re.findall(r"\]\(([^)]+)\)", review)
+        for test in ("ubs_actions.test.cjs", "browser/ubs-actions-overview.spec.cjs",
+                     "test_gitcode_actions_feedback.py", "test_triton_run_e2e.py",
+                     "test_published_health.py"):
+            self.assertIn("../tests/" + test, links)
+        for link in links:
+            if not link.startswith("https://"):
+                self.assertTrue((path.parent / link).is_file(), link)
 
 
 if __name__ == "__main__":

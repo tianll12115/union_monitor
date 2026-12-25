@@ -4,6 +4,11 @@
 
 ## 提交前验证
 
+- [ ] 每次提交前已按[统一看板自查清单](https://github.com/tianll12115/union_monitor/blob/main/docs/dashboard-self-review.md)复核暂存改动
+
+<!-- 汇总各次提交的适用项、证据和不适用原因。数据改动请写明快照窗口、源站样例、预期与实际值、回归用例。 -->
+自查记录：
+
 - [ ] 已执行 `python -B scripts/run_checks.py`（完整 Python / Node UT）
 - [ ] 已执行 `python -B scripts/run_checks.py --browser`（完整 Chromium、BASIC/Triton 必跑旅程）
 - [ ] 本次 `test-results/changed-coverage.json` 证明新增可执行代码行覆盖率严格大于 80%

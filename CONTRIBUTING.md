@@ -14,6 +14,10 @@ npx playwright install --with-deps chromium
 
 Linux / WSL 与 CI 最接近；Windows 可运行同一入口（Node 测试文件由脚本枚举，无需依赖 shell 展开通配符）。PowerShell 环境变量写法为 `$env:PYTHON='python'`。
 
+## 提交前自查
+
+每次 `git commit` 前，按[统一看板数据审查经验与提交前自查](docs/dashboard-self-review.md)检查暂存改动，记录适用项、证据和不适用原因。自查发现的偏差须先修复并补回归测试。使用命令行创建 PR 时，也要把自查记录写入正文。
+
 ## 本地验证
 
 ```sh
@@ -32,6 +36,9 @@ git switch -c codex/your-change
 git config core.hooksPath .githooks
 # 改动、补充相关测试后：
 git add <明确的文件>
+git diff --cached
+# 完成看板自查，并核对本次测试和覆盖率报告
+python -B scripts/run_checks.py --browser
 git commit -m "描述改动"
 python -B scripts/submit_pr.py --title "描述改动" --body-file /path/to/pr-body.md
 ```
